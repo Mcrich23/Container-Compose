@@ -42,7 +42,7 @@ Command support includes both available behavior and known gaps. A command being
 | `version` | Supported | Prints the Container-Compose version. | - |
 | `run`, `logs`, `exec`, `start`, `stop`, `restart`, `config`, `watch` | Unsupported | - | These subcommands are not implemented. Use Apple Container directly where appropriate. |
 
-Compose files can be selected with `-f`/`--file`, the working directory with `--cwd`, and the project name with `-p`/`--project-name`. Automatic discovery recognizes `compose.yml`, `compose.yaml`, `docker-compose.yml`, and `docker-compose.yaml`.
+Compose files can be selected with `-f`/`--file` (repeatable; see Multiple files below), the working directory with `--cwd`, and the project name with `-p`/`--project-name`. Automatic discovery recognizes `compose.yml`, `compose.yaml`, `docker-compose.yml`, and `docker-compose.yaml`.
 
 `up` and `down` leave containers labeled as belonging to another project alone. Unlabeled containers are matched by name.
 
@@ -55,7 +55,8 @@ Decoding a field does not guarantee it is applied at runtime. The table describe
 | Feature | Support | What works | What is missing or limited |
 | --- | --- | --- | --- |
 | Project name and profiles | Partial | Uses `--project-name`, `COMPOSE_PROJECT_NAME`, top-level `name`, then the Compose file’s directory name, in that order. Supports profiles and explicit service selection. | Resource isolation is incomplete. |
-| Multiple files, `include`, `extends` | Unsupported | - | No file merging, includes or service inheritance. |
+| Multiple files | Partial | Repeat `-f`/`--file` to merge files in order: mappings merge key by key and later files win; scalars and sequences are replaced. Relative paths resolve from the first file's directory. | No automatic `compose.override.yml` discovery. Sequences such as `ports` and `volumes` are replaced rather than merged by key. No `!reset`/`!override` tags. |
+| `include`, `extends` | Unsupported | - | No includes or service inheritance. |
 | `image` and `platform` | Supported | Run an image for the requested OS and architecture. | - |
 | `pull_policy` | Partial | Supports `always`, `never`, `missing` (`if_not_present`) and `build`. Under `missing`, images tagged `latest` are always pulled. | Time-based policies are unsupported. |
 | `build` | Partial | Accepts a context path or a mapping with `context`, `dockerfile`, map or list `args`, and `target`. The context defaults to `.`. Bare or null arguments inherit host values; missing values preserve Dockerfile defaults. | Other Compose build fields are not applied. |
