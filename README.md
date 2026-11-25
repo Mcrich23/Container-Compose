@@ -36,17 +36,18 @@ Command support includes both available behavior and known gaps. A command being
 | `build` | Supported | Builds service images with a chosen context, Dockerfile and target stage. Repeat `--build-arg KEY=value` to override build arguments. | - |
 | `pull` | Partial | By default, pulls images for enabled services and their dependencies. With explicit service names, pulls only those services unless `--include-deps` is set. Honors an explicit service `platform` and skips build-only services. Use `--policy always` or `--policy missing` to override `pull_policy`. Pulls up to three images at once, each shared image once, with a progress bar per image. A failed pull doesn't stop the others; the command exits nonzero afterward. | `--quiet` is unsupported. |
 | `ps` | Partial | Lists running project containers with name, image, status and published ports. `-a`/`--all` includes stopped containers. Uses project/service labels, falling back to names for containers without project labels. | No JSON output, quiet mode or status-filter option. Service selection uses the shared dependency resolver, so selecting a service also includes its dependencies. |
+| `logs` | Partial | Streams logs for enabled or named services concurrently, each line prefixed with a colored service name. Supports `--follow` (also `-f` after `logs`), `--tail`, `--no-color` and `--no-log-prefix`. Named services show only their own logs. Uses project/service labels, falling back to names for containers without project labels. | No `--since`, `--until` or `--timestamps`. `-f` before the subcommand still means `--file`. Services without a container are skipped with a warning. |
 | `port` | Partial | Run `container-compose port SERVICE PRIVATE_PORT` to print the published host address and port for a running service. Use `--protocol udp` to look up a UDP port. | Supports one container per service. |
 | `images` | Partial | Lists service, repository, tag, image ID and size. Uses `<service>:latest` for builds without an explicit image name. Looks up ID and size from local images. | Lists configured service images rather than inspecting the images attached to existing containers. Unavailable local details stay blank. Local matching does not check platform and can match another registry by a short image name. Digest references are split as repository/tag. No JSON or quiet output. Service selection also includes dependencies. |
 | `doctor` | Supported | Checks that the installed Apple Container CLI is at least the release Container-Compose is built against. | Exits with an error if the CLI is older or its version cannot be read. Newer releases pass without being verified against this build. |
 | `version` | Supported | Prints the Container-Compose version. | - |
-| `run`, `logs`, `exec`, `start`, `stop`, `restart`, `config`, `watch` | Unsupported | - | These subcommands are not implemented. Use Apple Container directly where appropriate. |
+| All other subcommands | Unsupported | - | Examples include `run`, `exec`, `config` and `watch`. Use Apple Container directly where appropriate. |
 
 Compose files can be selected with `-f`/`--file`, the working directory with `--cwd`, and the project name with `-p`/`--project-name`. Automatic discovery recognizes `compose.yml`, `compose.yaml`, `docker-compose.yml`, and `docker-compose.yaml`.
 
 `up` and `down` leave containers labeled as belonging to another project alone. Unlabeled containers are matched by name.
 
-Unsupported commands are not aliases for Apple Container commands. For example, use the Apple Container CLI directly to inspect logs or execute a process in an existing container.
+Unsupported commands are not aliases for Apple Container commands. For example, use the Apple Container CLI directly to execute a process in an existing container.
 
 ### Compose YAML
 
