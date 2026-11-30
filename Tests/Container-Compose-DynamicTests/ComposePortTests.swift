@@ -35,8 +35,9 @@ struct ComposePortTests {
             """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
         let cwd = project.base.path(percentEncoded: false)
-        // `defer` can't `await`, so remove the container with the CLI. This
-        // runs even when an expectation throws partway through.
+        // Removes the container with the CLI even when an expectation throws
+        // partway through. Cleanup stays synchronous because `await` in
+        // `defer` needs Swift 6.4, and the package supports Swift 6.1.
         defer {
             let process = Process()
             process.launchPath = "/usr/bin/env"
