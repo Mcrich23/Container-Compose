@@ -86,7 +86,7 @@ See the [Compose specification](https://compose-spec.github.io/compose-spec/spec
 
 - A Mac with Apple silicon. The package targets macOS 15 or later; macOS 26.0 or later is recommended and required for custom networks and container-to-container networking.
 - [Apple Container](https://github.com/apple/container) installed, with its system running for container operations (`container system start`).
-- For source builds: Git and a Swift 6.1 or later toolchain, available through [Xcode](https://developer.apple.com/xcode/resources/).
+- For source builds: Git and a Swift 6.4 or later toolchain, available through [Xcode](https://developer.apple.com/xcode/resources/).
 
 ### Installation
 
