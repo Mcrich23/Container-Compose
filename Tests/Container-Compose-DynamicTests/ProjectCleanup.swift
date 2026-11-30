@@ -1,0 +1,81 @@
+//===----------------------------------------------------------------------===//
+// Copyright © 2025 Morris Richman and the Container-Compose project authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//   https://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+//===----------------------------------------------------------------------===//
+
+//
+//  ProjectCleanup.swift
+//  Container-Compose
+//
+//  Cleanup shared by the dynamic test suites.
+//
+
+import ContainerAPIClient
+import Foundation
+
+@testable import ContainerComposeCore
+
+/// Tears down everything a dynamic test created for a compose project.
+///
+/// Runs `down` with `arguments`, then deletes the project's containers, which
+/// `down` only stops. Containers are found by the compose project label or by
+/// the names `up` would give each service, including `container_name`. Then
+/// deletes `images` and, when given, `directory`.
+///
+/// Every step ignores failures so a test can call this from `defer` after a
+/// failed expectation, or after `up` never created anything.
+///
+/// - Parameters:
+///   - arguments: The project options the test passed to `up`, such as
+///     `["--cwd", path]`.
+///   - images: Image references the test built and should remove, as
+///     written in the compose file.
+///   - directory: A temporary directory to delete afterward.
+func removeComposeProject(arguments: [String], images: [String] = [], directory: URL? = nil) async {
+    // Resolve before `down` so the names match what `up` used.
+    let project = try? ComposeProjectOptions.parse(arguments).resolve()
+
+    var down = try? ComposeDown.parse(arguments)
+    try? await down?.run()
+
+    if let project {
+        let client = ContainerClient()
+        let containers = (try? await client.list()) ?? []
+        for container in containers where project.services.contains(where: {
+            $0.matches(containerID: container.id, labels: container.configuration.labels, projectName: project.projectName)
+        }) {
+            try? await client.delete(id: container.id, force: true)
+        }
+    }
+
+    // The image store keys images by normalized reference, such as
+    // `docker.io/library/name:tag`, so look up each stored reference first.
+    let storedImages = images.isEmpty ? [] : ((try? await ClientImage.list()) ?? [])
+    for image in images {
+        if let stored = ComposeImages.matchingImage(for: image, in: storedImages) {
+            try? await ClientImage.delete(reference: stored.description.reference)
+        }
+    }
+
+    if let directory {
+        try? FileManager.default.removeItem(at: directory)
+    }
+}
+
+/// Tears down a project created with `DockerComposeYamlFiles.copyYamlToTemporaryLocation`,
+/// including its temporary directory.
+func removeComposeProject(at base: URL, images: [String] = []) async {
+    await removeComposeProject(
+        arguments: ["--cwd", base.path(percentEncoded: false)], images: images, directory: base)
+}

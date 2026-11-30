@@ -59,13 +59,7 @@ struct ComposeBuildTests {
         RUN test "$TARGETOS" = linux && test "$TARGETARCH" = arm64 && test -z "$TARGETVARIANT"
         """
         let project = try writeBuildProject(yaml: yaml, dockerfile: dockerfile)
-        defer {
-            let cleanup = Process()
-            cleanup.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            cleanup.arguments = ["container", "image", "delete", "--force", image]
-            if (try? cleanup.run()) != nil { cleanup.waitUntilExit() }
-            try? FileManager.default.removeItem(at: project.base)
-        }
+        defer { await removeComposeProject(at: project.base, images: [image]) }
         var build = try ComposeBuild.parse(["--cwd", project.base.path(percentEncoded: false)])
         try await build.run()
         #expect(try await imageExists(named: image))
