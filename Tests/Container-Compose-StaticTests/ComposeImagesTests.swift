@@ -65,6 +65,35 @@ struct ComposeImagesTests {
         #expect(ComposeImages.humanReadableSize(391 * 1024 * 1024) == "391 MB")
     }
 
+    // MARK: - Output formats
+
+    private let pulled = ComposeImages.Entry(
+        service: "web", repository: "nginx", tag: "latest",
+        digest: "sha256:0123456789abcdef0123", size: 2048)
+    private let missing = ComposeImages.Entry(
+        service: "app", repository: "app", tag: "latest", digest: nil, size: nil)
+
+    @Test("Table output shortens digests and humanizes sizes")
+    func imagesTableFormat() throws {
+        let out = try ComposeImages.render([pulled, missing], as: .table)
+        #expect(out.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) } == [
+            "SERVICE   REPOSITORY   TAG      IMAGE ID       SIZE",
+            "web       nginx        latest   0123456789ab   2.0 KB",
+            "app       app          latest",
+        ])
+    }
+
+    @Test("JSON output is one array with full digests and byte sizes")
+    func imagesJSONFormat() throws {
+        let out = try ComposeImages.render([pulled, missing], as: .json)
+        #expect(out == #"[{"ID":"sha256:0123456789abcdef0123","Repository":"nginx","Service":"web","Size":2048,"Tag":"latest"},{"ID":"","Repository":"app","Service":"app","Size":0,"Tag":"latest"}]"#)
+    }
+
+    @Test("images parses --format")
+    func imagesParsesFormat() throws {
+        #expect(try ComposeImages.parse(["--format", "json"]).format == .json)
+    }
+
     // MARK: - CLI parsing
 
     @Test("images accepts service arguments alongside the project option group")

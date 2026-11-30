@@ -39,6 +39,9 @@ public struct ComposeImages: AsyncParsableCommand {
     @Argument(help: "Specify the services to list")
     var services: [String] = []
 
+    @Option(help: "Format the output")
+    var format: OutputFormat = .table
+
     @OptionGroup
     var project: ComposeProjectOptions
 
@@ -50,8 +53,7 @@ public struct ComposeImages: AsyncParsableCommand {
         // surface IMAGE ID / SIZE when the image has already been pulled/built.
         let localImages = (try? await ClientImage.list()) ?? []
 
-        let header = ["SERVICE", "REPOSITORY", "TAG", "IMAGE ID", "SIZE"]
-        var rows: [[String]] = []
+        var entries: [Entry] = []
 
         for target in resolved.services {
             // Build-only services with no explicit `image` are tagged
@@ -60,16 +62,78 @@ public struct ComposeImages: AsyncParsableCommand {
             let (repository, tag) = Self.splitReference(imageRef)
 
             let match = Self.matchingImage(for: imageRef, in: localImages)
-            let imageID = match.map { Self.shortDigest($0.description.digest) } ?? ""
-            var size = ""
-            if let match, let bytes = try? await ClientImage.getFullImageSize(image: match) {
-                size = Self.humanReadableSize(bytes)
+            var size: Int64?
+            if let match {
+                size = try? await ClientImage.getFullImageSize(image: match)
             }
 
-            rows.append([target.serviceName, repository, tag, imageID, size])
+            entries.append(Entry(
+                service: target.serviceName,
+                repository: repository,
+                tag: tag,
+                digest: match?.description.digest,
+                size: size))
         }
 
-        print(TableFormatter.render(header: header, rows: rows))
+        print(try Self.render(entries, as: format))
+    }
+
+    /// One service's image in `images` output.
+    ///
+    /// The JSON keys follow `docker compose images --format json` where the
+    /// data overlaps. `Service` replaces Docker's `ContainerName` because rows
+    /// describe services, including ones with no container yet.
+    struct Entry: Encodable, Equatable {
+        var service: String
+        var repository: String
+        var tag: String
+        /// The full image digest, or `nil` when the image isn't available locally.
+        var digest: String?
+        /// The image size in bytes, or `nil` when it's unknown.
+        var size: Int64?
+
+        enum CodingKeys: String, CodingKey {
+            case service = "Service"
+            case repository = "Repository"
+            case tag = "Tag"
+            case digest = "ID"
+            case size = "Size"
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.container(keyedBy: CodingKeys.self)
+            try container.encode(service, forKey: .service)
+            try container.encode(repository, forKey: .repository)
+            try container.encode(tag, forKey: .tag)
+            // Missing values encode as empty and zero, like Docker, so every
+            // object has the same keys.
+            try container.encode(digest ?? "", forKey: .digest)
+            try container.encode(size ?? 0, forKey: .size)
+        }
+    }
+
+    /// Renders `entries` in the requested format.
+    ///
+    /// - Returns: An aligned table for `.table`, with short image IDs and
+    ///   human-readable sizes. For `.json`, a single JSON array with full
+    ///   digests and sizes in bytes, matching `docker compose images --format json`.
+    static func render(_ entries: [Entry], as format: OutputFormat) throws -> String {
+        switch format {
+        case .table:
+            return TableFormatter.render(
+                header: ["SERVICE", "REPOSITORY", "TAG", "IMAGE ID", "SIZE"],
+                rows: entries.map {
+                    [
+                        $0.service,
+                        $0.repository,
+                        $0.tag,
+                        $0.digest.map(shortDigest) ?? "",
+                        $0.size.map(humanReadableSize) ?? "",
+                    ]
+                })
+        case .json:
+            return try OutputFormat.jsonLine(entries)
+        }
     }
 
     /// Splits an image reference on the last `:`, treating a colon followed

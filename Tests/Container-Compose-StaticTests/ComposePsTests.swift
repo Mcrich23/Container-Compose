@@ -120,6 +120,62 @@ struct ComposePsTests {
         ])
     }
 
+    // MARK: - Output formats
+
+    private let sampleEntry = ComposePs.Entry(
+        name: "demo-web",
+        image: "nginx:latest",
+        project: "demo",
+        service: "web",
+        state: "running",
+        labels: ["com.docker.compose.project": "demo"],
+        publishers: [.init(url: "0.0.0.0", targetPort: 80, publishedPort: 8080, protocol: "tcp")])
+
+    @Test("Table output keeps the existing columns and port rendering")
+    func psTableFormat() throws {
+        let out = try ComposePs.render([sampleEntry], as: .table)
+        #expect(out.split(separator: "\n").map(String.init) == [
+            "NAME       IMAGE          STATUS    PORTS",
+            "demo-web   nginx:latest   running   0.0.0.0:8080->80/tcp",
+        ])
+    }
+
+    @Test("JSON output emits one Docker-shaped object per line")
+    func psJSONFormat() throws {
+        var unlabeled = sampleEntry
+        unlabeled.name = "demo-db"
+        unlabeled.service = nil
+        unlabeled.labels = [:]
+        unlabeled.publishers = []
+
+        let lines = try ComposePs.render([sampleEntry, unlabeled], as: .json).split(separator: "\n").map(String.init)
+        #expect(lines == [
+            #"{"ID":"demo-web","Image":"nginx:latest","Labels":{"com.docker.compose.project":"demo"},"Name":"demo-web","Project":"demo","Publishers":[{"Protocol":"tcp","PublishedPort":8080,"TargetPort":80,"URL":"0.0.0.0"}],"Service":"web","State":"running","Status":"running"}"#,
+            #"{"ID":"demo-db","Image":"nginx:latest","Labels":{},"Name":"demo-db","Project":"demo","Publishers":[],"Service":"","State":"running","Status":"running"}"#,
+        ])
+    }
+
+    @Test("JSON output for no containers is empty")
+    func psJSONEmpty() throws {
+        #expect(try ComposePs.render([], as: .json) == "")
+    }
+
+    @Test("Service names come from labels, then candidate names")
+    func psServiceName() throws {
+        let project = try demoProject()
+        #expect(ComposePs.serviceName(
+            containerID: "anything", labels: ["com.docker.compose.service": "db"], in: project) == "db")
+        #expect(ComposePs.serviceName(containerID: "web-x.demo", labels: [:], in: project) == "web-x")
+        #expect(ComposePs.serviceName(containerID: "unknown", labels: [:], in: project) == nil)
+    }
+
+    @Test("ps parses --format and rejects unknown values")
+    func psParsesFormat() throws {
+        #expect(try ComposePs.parse([]).format == .table)
+        #expect(try ComposePs.parse(["--format", "json"]).format == .json)
+        #expect(throws: (any Error).self) { try ComposePs.parse(["--format", "yaml"]) }
+    }
+
     // MARK: - CLI parsing
 
     @Test("ps accepts -a and service arguments alongside the project option group")

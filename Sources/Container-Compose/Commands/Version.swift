@@ -31,8 +31,38 @@ public struct Version: ParsableCommand {
         abstract: "Display the version information"
     )
 
-    public func run() {
-        print("\(Main.versionString)")
+    @Option(help: "Format the output")
+    var format: Format = .pretty
+
+    @Flag(help: "Show only the version number")
+    var short: Bool = false
+
+    /// Output styles for `version`, matching `docker compose version --format`.
+    enum Format: String, CaseIterable, ExpressibleByArgument {
+        case pretty
+        case json
+    }
+
+    public func run() throws {
+        print(try Self.render(format: format, short: short))
+    }
+
+    /// Renders the version in the requested style.
+    ///
+    /// - Returns: The bare version number when `short` is set, which takes
+    ///   precedence over `format`, like `docker compose version --short`.
+    ///   Otherwise the full version line for `.pretty`, or
+    ///   `{"version":"<number>"}` for `.json`.
+    static func render(format: Format, short: Bool) throws -> String {
+        if short {
+            return Main.version
+        }
+        switch format {
+        case .pretty:
+            return Main.versionString
+        case .json:
+            return try OutputFormat.jsonLine(["version": Main.version])
+        }
     }
     
     public init() {}
