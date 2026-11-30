@@ -50,6 +50,17 @@ public struct ComposePort: AsyncParsableCommand {
     }
 
     public func run() async throws {
+        print(try await publishedEndpoint())
+    }
+
+    /// Looks up the host endpoint published for the requested container port
+    /// on the service's running container.
+    ///
+    /// - Returns: The endpoint as `host:port`, with IPv6 hosts in brackets.
+    /// - Throws: `ComposeError.noSuchService` for an unknown service, or a
+    ///   `ValidationError` when the service has no running container or
+    ///   doesn't publish the port for the requested protocol.
+    func publishedEndpoint() async throws -> String {
         let resolved = try project.resolve(filteringBy: [service])
         guard let target = resolved.services.first(where: { $0.serviceName == service }) else {
             throw ComposeError.noSuchService(service)
@@ -74,7 +85,7 @@ public struct ComposePort: AsyncParsableCommand {
         guard let endpoint = endpoints.first else {
             throw ValidationError("Service '\(service)' has no published port for \(privatePort)/\(transport.rawValue).")
         }
-        print(endpoint)
+        return endpoint
     }
 
     static func publishedPort(for port: UInt16, containerStart: UInt16, hostStart: UInt16, count: UInt16) -> UInt16? {
