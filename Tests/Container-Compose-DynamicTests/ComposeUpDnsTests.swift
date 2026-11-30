@@ -30,11 +30,6 @@ struct ComposeUpDnsTests {
 
     private static let testDomain = "dnstest"
 
-    func stopInstance(location: URL) async throws {
-        var composeDown = try ComposeDown.parse(["--cwd", location.path(percentEncoded: false)])
-        try await composeDown.run()
-    }
-
     /// Mirrors `ComposeUp.checkDnsDomainRegistered` without making it public —
     /// shells out and parses with the same helper used by the production code.
     private func dnsDomainRegistered(_ domain: String) -> Bool {
@@ -89,6 +84,7 @@ struct ComposeUpDnsTests {
             depends_on: [db]
         """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
 
         var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
         try await composeUp.run()
@@ -119,17 +115,5 @@ struct ComposeUpDnsTests {
         let dottedLookup = containerExec(appID, ["getent", "hosts", dbID]) ?? ""
         #expect(shortLookup.contains(dbID), "short-name 'db' did not resolve to peer (got: \(shortLookup))")
         #expect(dottedLookup.contains(dbID), "dotted name '\(dbID)' did not resolve (got: \(dottedLookup))")
-
-        try? await stopInstance(location: project.base)
-        // Best-effort hard cleanup of stopped containers (ComposeDown stops but
-        // doesn't remove, matching docker compose down semantics).
-        _ = containerExec(appID, [])  // no-op if not running
-        let delete = Process()
-        delete.launchPath = "/usr/bin/env"
-        delete.arguments = ["container", "delete", "-f", appID, dbID]
-        delete.standardOutput = Pipe()
-        delete.standardError = Pipe()
-        try? delete.run()
-        delete.waitUntilExit()
     }
 }
