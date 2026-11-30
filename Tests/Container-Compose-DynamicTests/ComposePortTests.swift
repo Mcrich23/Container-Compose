@@ -24,6 +24,11 @@ import Testing
 @Suite("Compose Port Tests", .containerDependent, .serialized)
 struct ComposePortTests {
 
+    func stopInstance(location: URL) async throws {
+        var composeDown = try ComposeDown.parse(["--cwd", location.path(percentEncoded: false)])
+        try await composeDown.run()
+    }
+
     @Test("port reports the published endpoint of a running service")
     func reportsPublishedEndpoint() async throws {
         let yaml = """
@@ -35,17 +40,6 @@ struct ComposePortTests {
             """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
         let cwd = project.base.path(percentEncoded: false)
-        // Removes the container with the CLI even when an expectation throws
-        // partway through. Cleanup stays synchronous because `await` in
-        // `defer` needs Swift 6.4, and the package supports Swift 6.1.
-        defer {
-            let process = Process()
-            process.launchPath = "/usr/bin/env"
-            process.arguments = ["container", "delete", "--force", "\(project.name)-web"]
-            try? process.run()
-            process.waitUntilExit()
-            try? FileManager.default.removeItem(at: project.base)
-        }
 
         var composeUp = try ComposeUp.parse(["-d", "--cwd", cwd])
         try await composeUp.run()
@@ -59,8 +53,7 @@ struct ComposePortTests {
         let udp = try ComposePort.parse(["web", "80", "--protocol", "udp", "--cwd", cwd])
         await #expect(throws: (any Error).self) { try await udp.publishedEndpoint() }
 
-        let composeDown = try ComposeDown.parse(["--cwd", cwd])
-        try await composeDown.run()
+        try? await stopInstance(location: project.base)
 
         // A stopped service has no running container to report.
         await #expect(throws: (any Error).self) { try await tcp.publishedEndpoint() }
