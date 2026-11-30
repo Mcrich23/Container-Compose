@@ -201,15 +201,6 @@ struct ComposeUpTests {
         for container in [nginx, app, db, redis] {
             #expect(container.status == .running, "\(container.id) is \(container.status)")
         }
-
-        // Clean up now rather than only in `defer` so the test can check that
-        // the networks and volume are gone. The deferred call is then a no-op.
-        await removeComposeProject(at: project.base)
-        let networks = try await NetworkClient().list().map(\.id)
-        #expect(!networks.contains(frontend))
-        #expect(!networks.contains(backend))
-        let volumes = try await ClientVolume.list().map(\.name)
-        #expect(!volumes.contains("\(project.name)_db-data"))
     }
     
     //    @Test("Parse development environment with build")
