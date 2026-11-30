@@ -18,20 +18,32 @@ import Testing
 @testable import ContainerComposeCore
 
 struct ComposeDoctorTests {
-    @Test func acceptsPinnedRelease() throws {
-        let version = try ComposeDoctor.checkVersion("container CLI version 1.7.1 (build: release, commit: abc1234)")
-        #expect(version == "1.7.1")
+    @Test(arguments: [
+        ("container CLI version 1.7.1 (build: release, commit: abc1234)", "1.7.1"),
+        ("container CLI version 1.7.2", "1.7.2"),
+        ("container CLI version 1.10.0", "1.10.0"),
+        ("container CLI version 2.0.0-rc.1", "2.0.0-rc.1"),
+        ("container CLI version 1.7.1+build.5", "1.7.1+build.5"),
+    ])
+    func acceptsMinimumOrNewer(_ response: String, _ expected: String) throws {
+        #expect(try ComposeDoctor.checkVersion(response) == expected)
     }
 
     @Test(arguments: [
+        "container CLI version 1.5.0 (build: release, commit: unspeci)",
         "container CLI version 1.7.0",
-        "container CLI version 1.7.2",
         "container CLI version 1.7.1-rc.1",
+        "container CLI version 0.9.9",
         "unexpected output",
     ])
-    func rejectsUnverifiedVersions(_ response: String) {
+    func rejectsOlderOrUnreadableVersions(_ response: String) {
         #expect(throws: ValidationError.self) {
             try ComposeDoctor.checkVersion(response)
         }
+    }
+
+    @Test("The minimum version parses")
+    func minimumVersionParses() {
+        #expect(SemanticVersion(ComposeDoctor.minimumVersion) != nil)
     }
 }

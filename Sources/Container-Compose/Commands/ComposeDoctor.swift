@@ -24,7 +24,11 @@ struct ComposeDoctor: ParsableCommand {
         abstract: "Check the installed Apple Container CLI version"
     )
 
-    private static let expectedVersion = "1.7.1"
+    /// The oldest Apple Container release this build supports.
+    ///
+    /// - Important: Keep this in sync with the `container` version in
+    ///   `Package.resolved`.
+    static let minimumVersion = "1.7.1"
 
     func run() throws {
         print(Main.versionString)
@@ -46,22 +50,66 @@ struct ComposeDoctor: ParsableCommand {
             throw ValidationError("Could not run container --version. \(response)")
         }
         let version = try Self.checkVersion(response)
-        print("Apple Container \(version) matches this build.")
+        print("Apple Container \(version) meets the minimum version, \(Self.minimumVersion).")
     }
 
+    /// Reads the version from `container --version` output and checks it
+    /// against ``minimumVersion``.
+    ///
+    /// Newer releases pass. A prerelease of the minimum version, such as
+    /// `1.7.1-rc.1`, fails because it predates that release.
+    ///
+    /// - Returns: The installed version as printed, including any suffix.
+    /// - Throws: A `ValidationError` when the output has no readable version
+    ///   or the version is older than ``minimumVersion``.
     static func checkVersion(_ response: String) throws -> String {
-        guard let version = response.wholeMatch(
+        guard let match = response.wholeMatch(
             of: /container CLI version ([0-9]+\.[0-9]+\.[0-9]+[^\s]*)(?: \([^\r\n]*\))?/
-        )?.1 else {
+        ), let installed = SemanticVersion(String(match.1)),
+              let minimum = SemanticVersion(Self.minimumVersion)
+        else {
             throw ValidationError("Could not read the Apple Container version from: \(response)")
         }
 
-        guard version == Self.expectedVersion else {
+        guard installed >= minimum else {
             throw ValidationError(
-                "Found Apple Container \(version). This build expects \(Self.expectedVersion). Compatibility with other versions is unverified."
+                "Found Apple Container \(match.1). Container-Compose requires \(Self.minimumVersion) or later."
             )
         }
 
-        return String(version)
+        return String(match.1)
+    }
+}
+
+/// The parts of a semantic version that decide ordering.
+///
+/// Build metadata after `+` is ignored, as semantic versioning specifies.
+/// Prereleases sort before their release, but two prereleases of the same
+/// version compare equal because ``ComposeDoctor`` only needs to know whether
+/// a version is at least a stable release.
+struct SemanticVersion: Comparable {
+    var components: [Int]
+    var isPrerelease: Bool
+
+    /// Parses `major.minor.patch` with an optional `-prerelease` or
+    /// `+build` suffix.
+    ///
+    /// - Returns: `nil` when the version doesn't have exactly three numeric
+    ///   components.
+    init?(_ string: String) {
+        let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)[0]
+        let parts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        let fields = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        let numbers = fields.compactMap { Int($0) }
+        guard fields.count == 3, numbers.count == 3 else { return nil }
+        components = numbers
+        isPrerelease = parts.count > 1
+    }
+
+    static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {
+        if lhs.components != rhs.components {
+            return lhs.components.lexicographicallyPrecedes(rhs.components)
+        }
+        return lhs.isPrerelease && !rhs.isPrerelease
     }
 }
