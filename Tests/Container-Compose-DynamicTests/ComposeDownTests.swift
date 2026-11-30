@@ -27,7 +27,12 @@ struct ComposeDownTests {
 
     @Test("What goes up must come down - two containers")
     func testUpAndDownComplex() async throws {
+        // Suites run in parallel, and the WordPress test in `ComposeUpTests`
+        // publishes host port 8080 from the same fixture, so this copy uses
+        // a different host port.
         let yaml = DockerComposeYamlFiles.dockerComposeYaml1
+            .replacingOccurrences(of: "\"8080:80\"", with: "\"18084:80\"")
+        #expect(yaml != DockerComposeYamlFiles.dockerComposeYaml1, "Fixture's 8080:80 port mapping changed")
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
         defer { await removeComposeProject(at: project.base) }
 
