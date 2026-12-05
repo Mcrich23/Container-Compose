@@ -1565,6 +1565,23 @@ extension ComposeUp {
             let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
 
+            // Isolate child stdin from the caller's TTY so `container run -t`
+            // does not put the host terminal into raw mode (-isig) and swallow Ctrl+C.
+            var ptyMaster: FileHandle? = nil
+            if args.contains("-t") {
+                var master: Int32 = -1
+                var slave: Int32 = -1
+                if openpty(&master, &slave, nil, nil, nil) == 0 {
+                    ptyMaster = FileHandle(fileDescriptor: master, closeOnDealloc: true)
+                    process.standardInput = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+                } else {
+                    process.standardInput = FileHandle.nullDevice
+                }
+            } else {
+                process.standardInput = FileHandle.nullDevice
+            }
+            let retainedPtyMaster = ptyMaster
+
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             process.arguments = [command] + args
             process.currentDirectoryURL = URL(fileURLWithPath: cwd)
@@ -1597,6 +1614,7 @@ extension ComposeUp {
             process.terminationHandler = { proc in
                 stdoutHandle.readabilityHandler = nil
                 stderrHandle.readabilityHandler = nil
+                try? retainedPtyMaster?.close()
                 Task {
                     await ActiveProcesses.shared.remove(proc)
                 }
