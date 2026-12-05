@@ -72,6 +72,34 @@ private actor ForegroundRunHandle {
     func exitCodeIfCompleted() -> Int32? { exitCode }
 }
 
+/// Tracks child processes spawned during `up` so an interrupt can terminate them immediately.
+actor ActiveProcesses {
+    static let shared = ActiveProcesses()
+    private var processes: Set<Process> = []
+    private(set) var isShuttingDown = false
+
+    func add(_ process: Process) -> Bool {
+        guard !isShuttingDown else {
+            if process.isRunning { process.terminate() }
+            return false
+        }
+        processes.insert(process)
+        return true
+    }
+
+    func remove(_ process: Process) {
+        processes.remove(process)
+    }
+
+    func terminateAll() {
+        isShuttingDown = true
+        for process in processes where process.isRunning {
+            process.terminate()
+        }
+        processes.removeAll()
+    }
+}
+
 struct ComposeContainerStopTarget: Sendable {
     let containerName: String
     let timeoutInSeconds: Int32
@@ -139,6 +167,9 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     ]
 
     public mutating func run() async throws {
+        // Line-buffer stdout so piped/redirected environments (e.g. CI) flush progress immediately.
+        setlinebuf(stdout)
+
         // Load, decode, and resolve the compose project (shared resolution:
         // topologically ordered services, filtered by explicit names and
         // active Compose profiles).
@@ -146,92 +177,107 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let dockerCompose = project.compose
         projectName = project.projectName
 
-        // Load environment variables from .env file
-        environmentVariables = loadEnvFile(path: projectOptions.envFilePath)
-
-        // Handle 'version' field
-        if let version = dockerCompose.version {
-            print("Info: Docker Compose file version parsed as: \(version)")
-            print("Note: The 'version' field influences how a Docker Compose CLI interprets the file, but this custom 'container-compose' tool directly interprets the schema.")
+        // Intercept SIGINT/SIGTERM from the beginning of the command lifecycle.
+        let stopTargets = project.services.flatMap { target in
+            target.candidateContainerNames.map { name in
+                ComposeContainerStopTarget(
+                    containerName: name,
+                    timeoutInSeconds: target.service.stopTimeoutInSeconds
+                )
+            }
         }
+        let signalMonitor = Self.startSignalMonitoring(containerTargets: stopTargets)
+        defer { signalMonitor.cancel() }
 
-        if dockerCompose.name != nil {
-            print("Info: Docker Compose project name parsed as: \(projectName)")
-            print(
-                "Note: The 'name' field affects generated container names and default named-volume names. Full project-level isolation for other resources is not implemented by this tool."
-            )
-        } else {
-            print("Info: No 'name' field found in docker-compose.yml. Using directory name as project name: \(projectName)")
-        }
+        do {
+            // Load environment variables from .env file
+            environmentVariables = loadEnvFile(path: projectOptions.envFilePath)
 
-        // Determine whether real DNS is available for this project. If so, we'll
-        // give every container a dotted name (`<svc>.<dnsDomain>`) and pass
-        // `--dns-domain` so libc inside the container resolves peers via the
-        // daemon's DNS server. If not, fall back to /etc/hosts patching.
-        if let derived = ComposeProject.sanitizeDnsDomain(projectName) {
-            dnsDomain = derived
-            dnsAvailable = await checkDnsDomainRegistered(derived)
-            if dnsAvailable {
-                print("Info: DNS domain '\(derived)' is registered. Using real DNS for inter-container resolution.")
+            // Handle 'version' field
+            if let version = dockerCompose.version {
+                print("Info: Docker Compose file version parsed as: \(version)")
+                print("Note: The 'version' field influences how a Docker Compose CLI interprets the file, but this custom 'container-compose' tool directly interprets the schema.")
+            }
+
+            if dockerCompose.name != nil {
+                print("Info: Docker Compose project name parsed as: \(projectName)")
+                print(
+                    "Note: The 'name' field affects generated container names and default named-volume names. Full project-level isolation for other resources is not implemented by this tool."
+                )
             } else {
-                print("""
-                Note: DNS domain '\(derived)' is not registered. Inter-container hostname
-                      resolution will fall back to /etc/hosts patching. For real DNS:
-                          sudo container system dns create \(derived)
-                """)
+                print("Info: No 'name' field found in docker-compose.yml. Using directory name as project name: \(projectName)")
             }
-        }
 
-        // Fail fast on a typo'd/unknown service name, matching `docker compose up
-        // <svc>` ("no such service: <svc>"). Without this an unknown name selected
-        // nothing and a foreground `up` then blocked forever in
-        // `runForegroundUntilStopped` instead of returning.
-        let allServices: [(serviceName: String, service: Service)] = dockerCompose.services.compactMap { name, service in
-            guard let service else { return nil }
-            return (name, service)
-        }
-        try Service.validateRequestedServices(self.services, against: allServices)
-        // Stop Services. Pass every name a previous run might have used (legacy
-        // dashed, dotted DNS-mode, and explicit container_name) so the cleanup
-        // catches whichever shape exists on disk.
-        try await stopExistingContainers(project.services, remove: true)
-
-        // Process top-level networks
-        // This creates named networks defined in the docker-compose.yml
-        if let networks = dockerCompose.networks {
-            print("\n--- Processing Networks ---")
-            for (networkName, networkConfig) in networks {
-                try await setupNetwork(name: networkName, config: networkConfig)
+            // Determine whether real DNS is available for this project. If so, we'll
+            // give every container a dotted name (`<svc>.<dnsDomain>`) and pass
+            // `--dns-domain` so libc inside the container resolves peers via the
+            // daemon's DNS server. If not, fall back to /etc/hosts patching.
+            if let derived = ComposeProject.sanitizeDnsDomain(projectName) {
+                dnsDomain = derived
+                dnsAvailable = await checkDnsDomainRegistered(derived)
+                if dnsAvailable {
+                    print("Info: DNS domain '\(derived)' is registered. Using real DNS for inter-container resolution.")
+                } else {
+                    print("""
+                    Note: DNS domain '\(derived)' is not registered. Inter-container hostname
+                          resolution will fall back to /etc/hosts patching. For real DNS:
+                              sudo container system dns create \(derived)
+                    """)
+                }
             }
-            print("--- Networks Processed ---\n")
-        }
 
-        // Process top-level volumes
-        // This creates named volumes defined in the docker-compose.yml
-        if let volumes = dockerCompose.volumes {
-            print("\n--- Processing Volumes ---")
-            for (volumeName, volumeConfig) in volumes {
-                guard let volumeConfig else { continue }
-                try await createVolume(name: volumeName, config: volumeConfig)
+            // Fail fast on a typo'd/unknown service name, matching `docker compose up
+            // <svc>` ("no such service: <svc>"). Without this an unknown name selected
+            // nothing and a foreground `up` then blocked forever in
+            // `runForegroundUntilStopped` instead of returning.
+            let allServices: [(serviceName: String, service: Service)] = dockerCompose.services.compactMap { name, service in
+                guard let service else { return nil }
+                return (name, service)
             }
-            print("--- Volumes Processed ---\n")
-        }
+            try Service.validateRequestedServices(self.services, against: allServices)
+            // Stop Services. Pass every name a previous run might have used (legacy
+            // dashed, dotted DNS-mode, and explicit container_name) so the cleanup
+            // catches whichever shape exists on disk.
+            try await stopExistingContainers(project.services, remove: true)
 
-        // Process each service defined in the docker-compose.yml
-        print("\n--- Processing Services ---")
+            // Process top-level networks
+            // This creates named networks defined in the docker-compose.yml
+            if let networks = dockerCompose.networks {
+                print("\n--- Processing Networks ---")
+                for (networkName, networkConfig) in networks {
+                    try await setupNetwork(name: networkName, config: networkConfig)
+                }
+                print("--- Networks Processed ---\n")
+            }
 
-        print(project.services.map(\.serviceName))
-        for target in project.services {
-            try await configService(target.service, serviceName: target.serviceName, from: dockerCompose)
+            // Process top-level volumes
+            // This creates named volumes defined in the docker-compose.yml
+            if let volumes = dockerCompose.volumes {
+                print("\n--- Processing Volumes ---")
+                for (volumeName, volumeConfig) in volumes {
+                    guard let volumeConfig else { continue }
+                    try await createVolume(name: volumeName, config: volumeConfig)
+                }
+                print("--- Volumes Processed ---\n")
+            }
+
+            // Process each service defined in the docker-compose.yml
+            print("\n--- Processing Services ---")
+
+            print(project.services.map(\.serviceName))
+            for target in project.services {
+                try await configService(target.service, serviceName: target.serviceName, from: dockerCompose)
+            }
+        } catch {
+            if await ActiveProcesses.shared.isShuttingDown {
+                // Signal handler is stopping containers and will exit with 130/143.
+                await withCheckedContinuation { (_: CheckedContinuation<Void, Never>) in }
+            }
+            throw error
         }
 
         if !detach {
-            let stopTargets = project.services.map {
-                ComposeContainerStopTarget(
-                    containerName: containerName(for: $0.serviceName),
-                    timeoutInSeconds: $0.service.stopTimeoutInSeconds
-                )
-            }
+            signalMonitor.cancel()
             await runForegroundUntilStopped(containerTargets: stopTargets)
         }
     }
@@ -257,30 +303,41 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
             }
         }
 
-        // Bridge SIGINT/SIGTERM into an async stream. The `ContainerCommands`
-        // invoked during `up` leave these signals neutered (SIG_IGN) via
-        // ContainerAPIService's async signal machinery, so a foreground `up`
-        // previously ignored Ctrl-C. A `DispatchSource` signal source observes
-        // them regardless of disposition.
-        let signals = Self.makeSignalStream([SIGINT, SIGTERM])
-        var stopping = false
-        for await _ in signals {
-            if !stopping {
-                stopping = true
-                print("\nGracefully stopping... (press Ctrl+C again to force)")
-                Task {
-                    await Self.stopContainers(containerTargets)
-                    Foundation.exit(0)
-                }
-            } else {
-                print("\nForcing stop.")
-                Task {
-                    await Self.killContainers(containerNames)
-                    Foundation.exit(130)
+        let monitor = Self.startSignalMonitoring(containerTargets: containerTargets)
+        _ = await monitor.result
+        Foundation.exit(0)
+    }
+
+    /// Listens for SIGINT/SIGTERM across the command lifecycle, managing graceful
+    /// shutdown on first signal and forced kill on second signal.
+    @discardableResult
+    private static func startSignalMonitoring(
+        containerTargets: [ComposeContainerStopTarget]
+    ) -> Task<Void, Never> {
+        let containerNames = containerTargets.map(\.containerName)
+        let signals = makeSignalStream([SIGINT, SIGTERM])
+        return Task {
+            var stopping = false
+            for await sig in signals {
+                if !stopping {
+                    stopping = true
+                    print("\nGracefully stopping... (press Ctrl+C again to force)")
+                    fflush(stdout)
+                    Task {
+                        await ActiveProcesses.shared.terminateAll()
+                        await stopContainers(containerTargets)
+                        Foundation.exit(sig == SIGINT ? 130 : 143)
+                    }
+                } else {
+                    print("\nForcing stop.")
+                    fflush(stdout)
+                    Task {
+                        await killContainers(containerNames)
+                        Foundation.exit(130)
+                    }
                 }
             }
         }
-        Foundation.exit(0)
     }
 
     /// An `AsyncStream` of the given signals, delivered via `DispatchSource` so
@@ -596,6 +653,9 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let start = Date()
 
         while true {
+            guard !(await ActiveProcesses.shared.isShuttingDown) else {
+                throw CancellationError()
+            }
             try await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
             let container = try? await client.get(id: containerName)
             if container?.status == .running {
@@ -1265,10 +1325,12 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let startPeriod = Healthcheck.parseDuration(healthcheck.start_period, default: 0)
 
         if startPeriod > 0 {
+            guard !(await ActiveProcesses.shared.isShuttingDown) else { throw CancellationError() }
             try await Task.sleep(nanoseconds: UInt64(startPeriod * 1_000_000_000))
         }
 
         for attempt in 1...retries {
+            guard !(await ActiveProcesses.shared.isShuttingDown) else { throw CancellationError() }
             let exitCode = try await streamCommand(
                 "container",
                 args: ["exec", containerName] + execArguments,
@@ -1495,10 +1557,30 @@ extension ComposeUp {
         onStdout: @escaping (@Sendable (String) -> Void),
         onStderr: @escaping (@Sendable (String) -> Void)
     ) async throws -> Int32 {
-        try await withCheckedThrowingContinuation { continuation in
+        guard !(await ActiveProcesses.shared.isShuttingDown) else {
+            throw CancellationError()
+        }
+        return try await withCheckedThrowingContinuation { continuation in
             let process = Process()
             let stdoutPipe = Pipe()
             let stderrPipe = Pipe()
+
+            // Isolate child stdin from the caller's TTY so `container run -t`
+            // does not put the host terminal into raw mode (-isig) and swallow Ctrl+C.
+            var ptyMaster: FileHandle? = nil
+            if args.contains("-t") {
+                var master: Int32 = -1
+                var slave: Int32 = -1
+                if openpty(&master, &slave, nil, nil, nil) == 0 {
+                    ptyMaster = FileHandle(fileDescriptor: master, closeOnDealloc: true)
+                    process.standardInput = FileHandle(fileDescriptor: slave, closeOnDealloc: true)
+                } else {
+                    process.standardInput = FileHandle.nullDevice
+                }
+            } else {
+                process.standardInput = FileHandle.nullDevice
+            }
+            let retainedPtyMaster = ptyMaster
 
             process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
             process.arguments = [command] + args
@@ -1532,11 +1614,21 @@ extension ComposeUp {
             process.terminationHandler = { proc in
                 stdoutHandle.readabilityHandler = nil
                 stderrHandle.readabilityHandler = nil
+                try? retainedPtyMaster?.close()
+                Task {
+                    await ActiveProcesses.shared.remove(proc)
+                }
                 continuation.resume(returning: proc.terminationStatus)
             }
 
             do {
                 try process.run()
+                Task {
+                    let allowed = await ActiveProcesses.shared.add(process)
+                    if !allowed {
+                        process.terminate()
+                    }
+                }
             } catch {
                 continuation.resume(throwing: error)
             }
