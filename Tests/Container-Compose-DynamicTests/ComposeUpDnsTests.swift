@@ -21,11 +21,10 @@ import ContainerAPIClient
 import TestHelpers
 @testable import ContainerComposeCore
 
-/// Tests for the DNS-aware path in `ComposeUp`. These require a DNS domain to be
-/// pre-registered with `sudo container system dns create <domain>`. The test
-/// uses `dnstest` as a conventional fixed domain name; if it isn't registered,
-/// the test logs an instruction and returns rather than failing.
-@Suite("Compose Up Tests - Real DNS path", .containerDependent, .serialized)
+/// Tests service-name resolution through /etc/hosts and registered DNS domains.
+/// The DNS-path test requires a pre-registered `dnstest` domain and returns early
+/// with setup instructions when the domain is unavailable.
+@Suite("Compose Up Tests - Service name resolution", .containerDependent, .serialized)
 struct ComposeUpDnsTests {
 
     private static let testDomain = "dnstest"
@@ -67,6 +66,40 @@ struct ComposeUpDnsTests {
         return String(data: data, encoding: .utf8)
     }
 
+    @Test("Hosts fallback resolves peers when both services run as non-root")
+    func hostsFallbackForNonRootServices() async throws {
+        let yaml = """
+        services:
+          db:
+            image: alpine:latest
+            user: "65534:65534"
+            command: ["sleep", "120"]
+          app:
+            image: alpine:latest
+            user: "65534:65534"
+            command: ["sleep", "120"]
+            depends_on: [db]
+            healthcheck:
+              test: ["CMD-SHELL", 'test "$(id -u)" = 65534 && getent hosts db']
+              interval: 1s
+              retries: 3
+        """
+        let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        let projectName = project.base.lastPathComponent
+        let appID = "\(projectName)-app"
+        let dbID = "\(projectName)-db"
+
+        var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path])
+        try await composeUp.run()
+        defer {
+            try? await stopInstance(location: project.base)
+        }
+
+        #expect(containerExec(appID, ["id", "-u"])?.trimmingCharacters(in: .whitespacesAndNewlines) == "65534")
+        #expect(containerExec(appID, ["getent", "hosts", "db"]) != nil)
+        #expect(containerExec(dbID, ["getent", "hosts", "app"]) != nil)
+    }
+
     @Test("With DNS available, services use dotted names and skip /etc/hosts patching")
     func dnsPathUsesDottedNamesAndSkipsHostsPatch() async throws {
         guard dnsDomainRegistered(Self.testDomain) else {
@@ -92,6 +125,9 @@ struct ComposeUpDnsTests {
 
         var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
         try await composeUp.run()
+        defer {
+            try? await stopInstance(location: project.base)
+        }
 
         let appID = "app.\(Self.testDomain)"
         let dbID = "db.\(Self.testDomain)"
@@ -119,17 +155,5 @@ struct ComposeUpDnsTests {
         let dottedLookup = containerExec(appID, ["getent", "hosts", dbID]) ?? ""
         #expect(shortLookup.contains(dbID), "short-name 'db' did not resolve to peer (got: \(shortLookup))")
         #expect(dottedLookup.contains(dbID), "dotted name '\(dbID)' did not resolve (got: \(dottedLookup))")
-
-        try? await stopInstance(location: project.base)
-        // Best-effort hard cleanup of stopped containers (ComposeDown stops but
-        // doesn't remove, matching docker compose down semantics).
-        _ = containerExec(appID, [])  // no-op if not running
-        let delete = Process()
-        delete.launchPath = "/usr/bin/env"
-        delete.arguments = ["container", "delete", "-f", appID, dbID]
-        delete.standardOutput = Pipe()
-        delete.standardError = Pipe()
-        try? delete.run()
-        delete.waitUntilExit()
     }
 }

@@ -743,7 +743,8 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let cmd = "grep -qF '\(line)' /etc/hosts 2>/dev/null || echo '\(line)' >> /etc/hosts"
         let process = Process()
         process.launchPath = "/usr/bin/env"
-        process.arguments = ["container", "exec", containerID, "sh", "-c", cmd]
+        // /etc/hosts belongs to root even when the service runs as a non-root user.
+        process.arguments = ["container", "exec", "--user", "0", containerID, "sh", "-c", cmd]
         process.standardOutput = Pipe()
         process.standardError = Pipe()
         do { try process.run() } catch { return }
