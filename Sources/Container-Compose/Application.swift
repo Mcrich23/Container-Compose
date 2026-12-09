@@ -35,6 +35,7 @@ public struct Main: AsyncParsableCommand {
             ComposePs.self,
             ComposePort.self,
             ComposeImages.self,
+            ComposeLogs.self,
             Version.self
         ])
     
