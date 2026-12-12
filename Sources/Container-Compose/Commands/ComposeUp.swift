@@ -72,11 +72,6 @@ private actor ForegroundRunHandle {
     func exitCodeIfCompleted() -> Int32? { exitCode }
 }
 
-struct ComposeContainerStopTarget: Sendable {
-    let containerName: String
-    let timeoutInSeconds: Int32
-}
-
 public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     public init() {}
 
@@ -115,6 +110,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     /// Project name namespacing this run's containers; set once at the top of
     /// `run()` from the shared resolution, before anything reads it.
     private var projectName = ""
+    private var foreground: ForegroundSession? { ForegroundSession.current }
     /// Apple `container` DNS domain to use for inter-container resolution. Derived
     /// from `projectName` (sanitized to a valid DNS label). `nil` if the project
     /// name produces no usable label.
@@ -139,6 +135,19 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     ]
 
     public mutating func run() async throws {
+        guard !detach else {
+            try await startServices()
+            return
+        }
+
+        let session = ForegroundSession()
+        try await session.run { [self] in
+            var command = self
+            try await command.startServices()
+        }
+    }
+
+    private mutating func startServices() async throws {
         // Load, decode, and resolve the compose project (shared resolution:
         // topologically ordered services, filtered by explicit names and
         // active Compose profiles).
@@ -184,8 +193,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
 
         // Fail fast on a typo'd/unknown service name, matching `docker compose up
         // <svc>` ("no such service: <svc>"). Without this an unknown name selected
-        // nothing and a foreground `up` then blocked forever in
-        // `runForegroundUntilStopped` instead of returning.
+        // nothing and a foreground `up` then waited forever.
         let allServices: [(serviceName: String, service: Service)] = dockerCompose.services.compactMap { name, service in
             guard let service else { return nil }
             return (name, service)
@@ -194,6 +202,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         // Stop Services. Pass every name a previous run might have used (legacy
         // dashed, dotted DNS-mode, and explicit container_name) so the cleanup
         // catches whichever shape exists on disk.
+        try Task.checkCancellation()
         try await stopExistingContainers(project.services, remove: true)
 
         // Process top-level networks
@@ -201,6 +210,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         if let networks = dockerCompose.networks {
             print("\n--- Processing Networks ---")
             for (networkName, networkConfig) in networks {
+                try Task.checkCancellation()
                 try await setupNetwork(name: networkName, config: networkConfig)
             }
             print("--- Networks Processed ---\n")
@@ -212,6 +222,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
             print("\n--- Processing Volumes ---")
             for (volumeName, volumeConfig) in volumes {
                 guard let volumeConfig else { continue }
+                try Task.checkCancellation()
                 try await createVolume(name: volumeName, config: volumeConfig)
             }
             print("--- Volumes Processed ---\n")
@@ -222,137 +233,12 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
 
         print(project.services.map(\.serviceName))
         for target in project.services {
+            try Task.checkCancellation()
             try await configService(target.service, serviceName: target.serviceName, from: dockerCompose)
         }
 
-        if !detach {
-            let stopTargets = project.services.map {
-                ComposeContainerStopTarget(
-                    containerName: containerName(for: $0.serviceName),
-                    timeoutInSeconds: $0.service.stopTimeoutInSeconds
-                )
-            }
-            await runForegroundUntilStopped(containerTargets: stopTargets)
-        }
-    }
-
-    /// Foreground (`up` without `--detach`) behavior, matching `docker compose up`:
-    ///   - Ctrl-C (SIGINT) / `kill` (SIGTERM) gracefully stops the project's
-    ///     containers, then exits. A second signal forces an immediate exit.
-    ///   - If the containers stop on their own — or via `container compose down`
-    ///     from another shell — `up` returns instead of hanging forever.
-    ///
-    /// Takes resolved container names paired with their Compose stop timeouts:
-    /// a service's container may be named via explicit `container_name` or the
-    /// dotted `<service>.<dnsDomain>` DNS convention, not just `<project>-<service>`.
-    func runForegroundUntilStopped(containerTargets: [ComposeContainerStopTarget]) async -> Never {
-        let containerNames = containerTargets.map(\.containerName)
-
-        // Exit once the containers stop by themselves or are stopped externally.
-        if !containerNames.isEmpty {
-            Task {
-                await Self.waitUntilAllContainersStopped(containerNames)
-                print("\nAll containers have stopped.")
-                Foundation.exit(0)
-            }
-        }
-
-        // Bridge SIGINT/SIGTERM into an async stream. The `ContainerCommands`
-        // invoked during `up` leave these signals neutered (SIG_IGN) via
-        // ContainerAPIService's async signal machinery, so a foreground `up`
-        // previously ignored Ctrl-C. A `DispatchSource` signal source observes
-        // them regardless of disposition.
-        let signals = Self.makeSignalStream([SIGINT, SIGTERM])
-        var stopping = false
-        for await _ in signals {
-            if !stopping {
-                stopping = true
-                print("\nGracefully stopping... (press Ctrl+C again to force)")
-                Task {
-                    await Self.stopContainers(containerTargets)
-                    Foundation.exit(0)
-                }
-            } else {
-                print("\nForcing stop.")
-                Task {
-                    await Self.killContainers(containerNames)
-                    Foundation.exit(130)
-                }
-            }
-        }
-        Foundation.exit(0)
-    }
-
-    /// An `AsyncStream` of the given signals, delivered via `DispatchSource` so
-    /// they're received even after the disposition has been set to `SIG_IGN`.
-    private static func makeSignalStream(_ signals: [Int32]) -> AsyncStream<Int32> {
-        AsyncStream { continuation in
-            let queue = DispatchQueue(label: "container-compose.signals")
-            let sources: [DispatchSourceSignal] = signals.map { sig in
-                // Ignore the default action so the DispatchSource alone handles it.
-                signal(sig, SIG_IGN)
-                let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
-                source.setEventHandler { continuation.yield(sig) }
-                source.resume()
-                return source
-            }
-            continuation.onTermination = { _ in sources.forEach { $0.cancel() } }
-        }
-    }
-
-    /// Gracefully stops (without removing) the named containers — the
-    /// `docker compose up` Ctrl-C contract leaves stopped containers in place.
-    private static func stopContainers(_ containerTargets: [ComposeContainerStopTarget]) async {
-        let client = ContainerClient()
-        for target in containerTargets {
-            guard let container = try? await client.get(id: target.containerName) else { continue }
-            print("Stopping container: \(target.containerName)")
-            do {
-                try await client.stop(
-                    id: container.id,
-                    opts: ComposeStopOptions.resolve(timeoutInSeconds: target.timeoutInSeconds)
-                )
-            } catch {
-                print("Error stopping container \(target.containerName): \(error)")
-            }
-        }
-    }
-
-    /// Force-stops the named containers with SIGKILL — the second-Ctrl-C
-    /// contract, matching `docker compose up`'s "press Ctrl+C again to force".
-    private static func killContainers(_ containerNames: [String]) async {
-        let client = ContainerClient()
-        for name in containerNames {
-            guard let container = try? await client.get(id: name) else { continue }
-            print("Killing container: \(name)")
-            try? await client.kill(id: container.id, signal: "SIGKILL")
-        }
-    }
-
-    /// Polls until every named container has been observed running at least once
-    /// and then none remain running (stopped naturally or via `down`). Requiring
-    /// "seen running first" avoids returning before the containers have started.
-    private static func waitUntilAllContainersStopped(_ containerNames: [String], interval: TimeInterval = 1.0) async {
-        let client = ContainerClient()
-        // `runForegroundUntilStopped` is only reached after `configService` has
-        // already confirmed every container started (running or completed), so
-        // treat them all as already observed: a `.stopped` container from here on
-        // is one that exited, not one that hasn't started yet. Without this, a
-        // fast one-shot that exits before the first poll would never be observed
-        // `.running` and foreground `up` would hang forever.
-        var seenRunning = Set<String>(containerNames)
-        while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-            var running = Set<String>()
-            for name in containerNames {
-                if let container = try? await client.get(id: name), container.status == .running {
-                    running.insert(name)
-                }
-            }
-            seenRunning.formUnion(running)
-            if seenRunning.count == containerNames.count && running.isEmpty {
-                return
-            }
+        if let foreground {
+            try await foreground.waitForContainers()
         }
     }
 
@@ -676,6 +562,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let client = ContainerClient()
         for target in targets {
             for name in target.candidateContainerNames {
+                try Task.checkCancellation()
                 guard let container = try? await client.get(id: name) else { continue }
 
                 // Never delete another project's container on a name collision;
@@ -695,6 +582,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
                 } catch {
                     print("Error Stopping Container: \(error)")
                 }
+                try Task.checkCancellation()
                 if remove {
                     do {
                         try await client.delete(id: container.id)
@@ -914,6 +802,9 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         var labels = service.labels ?? [:]
         labels["com.docker.compose.project"] = projectName
         labels["com.docker.compose.service"] = serviceName
+        if let foreground {
+            labels[ForegroundSession.label] = foreground.id
+        }
         for key in labels.keys.sorted() {
             runCommandArgs.append(contentsOf: ["--label", "\(key)=\(labels[key] ?? "")"])
         }
@@ -1186,6 +1077,8 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
                 try await Self.waitForInitExitCode(containerName: detachedContainerName)
             }, for: detachedContainerName)
         } else {
+            try Task.checkCancellation()
+            let target = ForegroundSession.Target(name: containerName, timeout: service.stopTimeoutInSeconds)
             let runHandle = ForegroundRunHandle()
             foregroundRunHandle = runHandle
             Task { [self, selectedColor, activity, runHandle] in
@@ -1202,15 +1095,17 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
                     let exitCode = try await streamCommand(
                         "container",
                         args: ["run"] + runCommandArgs,
+                        target: target,
                         onStdout: handleOutput,
                         onStderr: handleOutput
                     )
                     await runHandle.complete(exitCode)
-                    if exitCode != 0 {
+                    if exitCode != 0, foreground?.isStopping != true {
                         fputs("Error: Service '\(serviceName)' exited with status \(exitCode).\n", stderr)
                     }
                 } catch {
                     await runHandle.complete(-1)
+                    guard foreground?.isStopping != true else { return }
                     fputs("Error starting service '\(serviceName)': \(error)\n", stderr)
                 }
             }
@@ -1266,10 +1161,13 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let startPeriod = Healthcheck.parseDuration(healthcheck.start_period, default: 0)
 
         if startPeriod > 0 {
+            print("Waiting for the health check for \(serviceName)...")
+            fflush(stdout)
             try await Task.sleep(nanoseconds: UInt64(startPeriod * 1_000_000_000))
         }
 
         for attempt in 1...retries {
+            try Task.checkCancellation()
             let exitCode = try await streamCommand(
                 "container",
                 args: ["exec", containerName] + execArguments,
@@ -1493,6 +1391,7 @@ extension ComposeUp {
     func streamCommand(
         _ command: String,
         args: [String] = [],
+        target: ForegroundSession.Target? = nil,
         onStdout: @escaping (@Sendable (String) -> Void),
         onStderr: @escaping (@Sendable (String) -> Void)
     ) async throws -> Int32 {
@@ -1530,14 +1429,20 @@ extension ComposeUp {
                 }
             }
 
+            let session = foreground
             process.terminationHandler = { proc in
+                session?.finished(proc)
                 stdoutHandle.readabilityHandler = nil
                 stderrHandle.readabilityHandler = nil
                 continuation.resume(returning: proc.terminationStatus)
             }
 
             do {
-                try process.run()
+                if let session {
+                    try session.launch(process, target: target)
+                } else {
+                    try process.run()
+                }
             } catch {
                 continuation.resume(throwing: error)
             }
