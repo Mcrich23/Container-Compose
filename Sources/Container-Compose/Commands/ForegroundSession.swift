@@ -17,12 +17,9 @@
 import ArgumentParser
 import ContainerAPIClient
 import Foundation
-import os
 
 /// Owns the signal handlers and attached processes for one foreground `up`.
-/// The lock serializes process launch with shutdown, including the interval
-/// between starting a child and recording its container name.
-struct ForegroundSession: Sendable {
+actor ForegroundSession {
     struct Target: Sendable {
         let name: String
         let timeout: Int32
@@ -32,36 +29,41 @@ struct ForegroundSession: Sendable {
     static let label = "io.container-compose.run"
     let id = UUID().uuidString
 
-    private struct State: Sendable {
-        var stopping = false
-        var targets: [Target] = []
-        var launchers: [String: Process] = [:]
-        var probes: Set<Process> = []
-    }
+    private(set) var isStopping = false
+    private var targets: [Target] = []
+    private var launchers: [String: Process] = [:]
+    private var probes: Set<Process> = []
 
-    // Copies of the session share the same lock and its protected state.
-    private let state = OSAllocatedUnfairLock(initialState: State())
-
-    var isStopping: Bool { state.withLock { $0.stopping } }
-
-    /// A child without a target is a health probe.
-    func launch(_ process: Process, target: Target?) throws {
-        try state.withLock { state in
-            guard !state.stopping else { throw CancellationError() }
-            try process.run()
-            if let target {
-                state.targets.append(target)
-                state.launchers[target.name] = process
-            } else {
-                state.probes.insert(process)
+    /// Launch and register the child without suspending so shutdown sees every
+    /// process that started. A child without a target is a health probe.
+    func runProcess(_ process: Process, target: Target?) async throws -> Int32 {
+        defer { finished(process, target: target) }
+        return try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
+            do {
+                try launch(process, target: target)
+            } catch {
+                continuation.resume(throwing: error)
             }
         }
     }
 
-    func finished(_ process: Process) {
-        state.withLock { state in
-            state.probes.remove(process)
-            state.launchers = state.launchers.filter { $0.value !== process }
+    private func launch(_ process: Process, target: Target?) throws {
+        guard !isStopping else { throw CancellationError() }
+        try process.run()
+        if let target {
+            targets.append(target)
+            launchers[target.name] = process
+        } else {
+            probes.insert(process)
+        }
+    }
+
+    private func finished(_ process: Process, target: Target?) {
+        if let target {
+            if launchers[target.name] === process { launchers[target.name] = nil }
+        } else {
+            probes.remove(process)
         }
     }
 
@@ -111,7 +113,7 @@ struct ForegroundSession: Sendable {
             case .completed(let result):
                 if graceful == nil { return try result.get() }
             case .interrupt where graceful == nil:
-                state.withLock { $0.stopping = true }
+                isStopping = true
                 startup.cancel()
                 print("\nGracefully stopping... (press Ctrl+C again to force)")
                 fflush(stdout)
@@ -139,7 +141,7 @@ struct ForegroundSession: Sendable {
     }
 
     func waitForContainers() async throws {
-        let names = state.withLock { $0.targets.map(\.name) }
+        let names = targets.map(\.name)
         let client = ContainerClient()
         while true {
             try await Task.sleep(for: .seconds(1))
@@ -156,16 +158,15 @@ struct ForegroundSession: Sendable {
     }
 
     private func stop(force: Bool) async {
-        let snapshot = state.withLock { $0 }
         let client = ContainerClient()
-        for child in snapshot.probes where child.isRunning {
+        for child in probes where child.isRunning {
             child.terminate()
         }
-        for target in snapshot.targets.reversed() {
+        for target in targets.reversed() {
             guard !Task.isCancelled else { return }
             // A run still fetching its image may have no container to stop yet.
             // Stop that launcher before looking up the final runtime state.
-            if let child = snapshot.launchers[target.name],
+            if let child = launchers[target.name],
                child.isRunning {
                 let container = try? await client.get(id: target.name)
                 if container?.status != .running || container?.configuration.labels[Self.label] != id {

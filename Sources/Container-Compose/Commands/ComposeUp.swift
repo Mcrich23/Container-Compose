@@ -1100,12 +1100,12 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
                         onStderr: handleOutput
                     )
                     await runHandle.complete(exitCode)
-                    if exitCode != 0, foreground?.isStopping != true {
+                    if exitCode != 0, await foreground?.isStopping != true {
                         fputs("Error: Service '\(serviceName)' exited with status \(exitCode).\n", stderr)
                     }
                 } catch {
                     await runHandle.complete(-1)
-                    guard foreground?.isStopping != true else { return }
+                    guard await foreground?.isStopping != true else { return }
                     fputs("Error starting service '\(serviceName)': \(error)\n", stderr)
                 }
             }
@@ -1395,54 +1395,50 @@ extension ComposeUp {
         onStdout: @escaping (@Sendable (String) -> Void),
         onStderr: @escaping (@Sendable (String) -> Void)
     ) async throws -> Int32 {
-        try await withCheckedThrowingContinuation { continuation in
-            let process = Process()
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
+        let process = Process()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
 
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [command] + args
-            process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [command] + args
+        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
 
-            var childEnvironment = ProcessInfo.processInfo.environment
-            childEnvironment["PATH"] = mergedExecutablePath(existing: childEnvironment["PATH"])
-            process.environment = childEnvironment
+        var childEnvironment = ProcessInfo.processInfo.environment
+        childEnvironment["PATH"] = mergedExecutablePath(existing: childEnvironment["PATH"])
+        process.environment = childEnvironment
 
-            let stdoutHandle = stdoutPipe.fileHandleForReading
-            let stderrHandle = stderrPipe.fileHandleForReading
+        let stdoutHandle = stdoutPipe.fileHandleForReading
+        let stderrHandle = stderrPipe.fileHandleForReading
 
-            stdoutHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty else { return }
-                if let string = String(data: data, encoding: .utf8) {
-                    onStdout(string)
-                }
+        stdoutHandle.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            if let string = String(data: data, encoding: .utf8) {
+                onStdout(string)
             }
+        }
 
-            stderrHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty else { return }
-                if let string = String(data: data, encoding: .utf8) {
-                    onStderr(string)
-                }
+        stderrHandle.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            if let string = String(data: data, encoding: .utf8) {
+                onStderr(string)
             }
+        }
 
-            let session = foreground
-            process.terminationHandler = { proc in
-                session?.finished(proc)
-                stdoutHandle.readabilityHandler = nil
-                stderrHandle.readabilityHandler = nil
-                continuation.resume(returning: proc.terminationStatus)
-            }
-
+        defer {
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+        }
+        if let foreground {
+            return try await foreground.runProcess(process, target: target)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
             do {
-                if let session {
-                    try session.launch(process, target: target)
-                } else {
-                    try process.run()
-                }
+                try process.run()
             } catch {
                 continuation.resume(throwing: error)
             }
