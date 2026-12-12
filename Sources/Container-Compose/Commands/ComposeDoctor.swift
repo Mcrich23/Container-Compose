@@ -17,6 +17,7 @@
 
 import ArgumentParser
 import Foundation
+import Rainbow
 
 struct ComposeDoctor: ParsableCommand {
     static let configuration = CommandConfiguration(
@@ -33,6 +34,16 @@ struct ComposeDoctor: ParsableCommand {
     func run() throws {
         print(Main.versionString)
 
+        do {
+            let version = try Self.installedVersion()
+            print("[✓]".green, "Apple Container \(version) is compatible.")
+        } catch {
+            print("[✗]".red, error)
+            throw ExitCode.failure
+        }
+    }
+
+    private static func installedVersion() throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["container", "--version"]
@@ -40,17 +51,23 @@ struct ComposeDoctor: ParsableCommand {
         let output = Pipe()
         process.standardOutput = output
         process.standardError = output
-        try process.run()
+        do {
+            try process.run()
+        } catch {
+            throw ValidationError("Couldn’t run `container --version`. \(error.localizedDescription)")
+        }
         let data = output.fileHandleForReading.readDataToEndOfFile()
         process.waitUntilExit()
 
         let response = String(decoding: data, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard process.terminationStatus == 0 else {
-            throw ValidationError("Could not run container --version. \(response)")
+        if process.terminationStatus == 127 {
+            throw ValidationError("Couldn’t find Apple Container. Install version \(minimumVersion) or later and make sure `container` is on your PATH.")
         }
-        let version = try Self.checkVersion(response)
-        print("Apple Container \(version) meets the minimum version, \(Self.minimumVersion).")
+        guard process.terminationStatus == 0 else {
+            throw ValidationError("Couldn’t run `container --version`. \(response)")
+        }
+        return try checkVersion(response)
     }
 
     /// Reads the version from `container --version` output and checks it
@@ -68,12 +85,12 @@ struct ComposeDoctor: ParsableCommand {
         ), let installed = SemanticVersion(String(match.1)),
               let minimum = SemanticVersion(Self.minimumVersion)
         else {
-            throw ValidationError("Could not read the Apple Container version from: \(response)")
+            throw ValidationError("Couldn’t read the Apple Container version. Run `container --version` to check the output.")
         }
 
         guard installed >= minimum else {
             throw ValidationError(
-                "Found Apple Container \(match.1). Container-Compose requires \(Self.minimumVersion) or later."
+                "Apple Container \(match.1) is installed. Update to \(Self.minimumVersion) or later."
             )
         }
 
