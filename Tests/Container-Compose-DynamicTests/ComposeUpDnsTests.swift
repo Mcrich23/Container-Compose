@@ -29,11 +29,6 @@ struct ComposeUpDnsTests {
 
     private static let testDomain = "dnstest"
 
-    func stopInstance(location: URL) async throws {
-        var composeDown = try ComposeDown.parse(["--cwd", location.path(percentEncoded: false)])
-        try await composeDown.run()
-    }
-
     /// Mirrors `ComposeUp.checkDnsDomainRegistered` without making it public —
     /// shells out and parses with the same helper used by the production code.
     private func dnsDomainRegistered(_ domain: String) -> Bool {
@@ -122,6 +117,7 @@ struct ComposeUpDnsTests {
             depends_on: [db]
         """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
 
         var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
         try await composeUp.run()
