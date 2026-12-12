@@ -17,11 +17,12 @@
 import ArgumentParser
 import ContainerAPIClient
 import Foundation
+import os
 
 /// Owns the signal handlers and attached processes for one foreground `up`.
 /// The lock serializes process launch with shutdown, including the interval
 /// between starting a child and recording its container name.
-final class ForegroundSession: @unchecked Sendable {
+struct ForegroundSession: Sendable {
     struct Target: Sendable {
         let name: String
         let timeout: Int32
@@ -31,31 +32,36 @@ final class ForegroundSession: @unchecked Sendable {
     static let label = "io.container-compose.run"
     let id = UUID().uuidString
 
-    private let lock = NSLock()
-    private var stopping = false
-    var isStopping: Bool { lock.withLock { stopping } }
-    private var targets: [Target] = []
-    private var launchers: [String: Process] = [:]
-    private var probes: Set<Process> = []
+    private struct State: Sendable {
+        var stopping = false
+        var targets: [Target] = []
+        var launchers: [String: Process] = [:]
+        var probes: Set<Process> = []
+    }
+
+    // Copies of the session share the same lock and its protected state.
+    private let state = OSAllocatedUnfairLock(initialState: State())
+
+    var isStopping: Bool { state.withLock { $0.stopping } }
 
     /// A child without a target is a health probe.
     func launch(_ process: Process, target: Target?) throws {
-        try lock.withLock {
-            guard !stopping else { throw CancellationError() }
+        try state.withLock { state in
+            guard !state.stopping else { throw CancellationError() }
             try process.run()
             if let target {
-                targets.append(target)
-                launchers[target.name] = process
+                state.targets.append(target)
+                state.launchers[target.name] = process
             } else {
-                probes.insert(process)
+                state.probes.insert(process)
             }
         }
     }
 
     func finished(_ process: Process) {
-        lock.withLock {
-            probes.remove(process)
-            launchers = launchers.filter { $0.value !== process }
+        state.withLock { state in
+            state.probes.remove(process)
+            state.launchers = state.launchers.filter { $0.value !== process }
         }
     }
 
@@ -105,7 +111,7 @@ final class ForegroundSession: @unchecked Sendable {
             case .completed(let result):
                 if graceful == nil { return try result.get() }
             case .interrupt where graceful == nil:
-                lock.withLock { stopping = true }
+                state.withLock { $0.stopping = true }
                 startup.cancel()
                 print("\nGracefully stopping... (press Ctrl+C again to force)")
                 fflush(stdout)
@@ -133,7 +139,7 @@ final class ForegroundSession: @unchecked Sendable {
     }
 
     func waitForContainers() async throws {
-        let names = lock.withLock { targets.map(\.name) }
+        let names = state.withLock { $0.targets.map(\.name) }
         let client = ContainerClient()
         while true {
             try await Task.sleep(for: .seconds(1))
@@ -150,16 +156,16 @@ final class ForegroundSession: @unchecked Sendable {
     }
 
     private func stop(force: Bool) async {
-        let (services, processes, checks) = lock.withLock { (targets, launchers, probes) }
+        let snapshot = state.withLock { $0 }
         let client = ContainerClient()
-        for child in checks where child.isRunning {
+        for child in snapshot.probes where child.isRunning {
             child.terminate()
         }
-        for target in services.reversed() {
+        for target in snapshot.targets.reversed() {
             guard !Task.isCancelled else { return }
             // A run still fetching its image may have no container to stop yet.
             // Stop that launcher before looking up the final runtime state.
-            if let child = processes[target.name],
+            if let child = snapshot.launchers[target.name],
                child.isRunning {
                 let container = try? await client.get(id: target.name)
                 if container?.status != .running || container?.configuration.labels[Self.label] != id {
