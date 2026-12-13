@@ -31,11 +31,12 @@ Command support includes both available behavior and known gaps. A command being
 
 | Command | Support | What works | What is missing or limited |
 | --- | --- | --- | --- |
-| `up` | Partial | Starts enabled or explicitly named services and their dependencies in dependency order. Attempts to stop and remove existing selected containers before starting replacements. Supports detached operation, foreground output, rebuilding with `-b`/`--build`, and `--no-cache`. | Foreground signal handling is installed only after service startup, leaving startup and health-check waits uncovered. Use `down` to stop them. Independent services start sequentially. `--no-cache` only affects a build that runs; use `--build` to rebuild an existing local image. Cleanup errors are printed and startup continues. Other YAML limits are listed below. |
+| `up` | Partial | Starts enabled or explicitly named services and their dependencies in dependency order. Attempts to stop and remove existing selected containers before starting replacements. Supports detached operation, foreground output, rebuilding with `-b`/`--build`, and `--no-cache`. In the foreground, Ctrl+C or `SIGTERM` stops services started by this run, including during startup and health checks. Press Ctrl+C again to force a stop. | Independent services start sequentially. `--no-cache` only affects a build that runs; use `--build` to rebuild an existing local image. Cleanup errors are printed and startup continues. Other YAML limits are listed below. |
 | `down` | Partial | Attempts to stop selected project containers using `stop_grace_period`. | Does not remove containers, networks or named volumes. Uses the shared profile and dependency selection: inactive-profile services are included when explicitly named or required by a selected service, but otherwise skipped. Stop errors are printed and do not fail the command; YAML `stop_signal` is not applied. |
 | `build` | Supported | Builds service images with a chosen context, Dockerfile and target stage. Repeat `--build-arg KEY=value` to override build arguments. | - |
 | `pull` | Partial | By default, pulls images for enabled services and their dependencies. With explicit service names, pulls only those services unless `--include-deps` is set. Honors an explicit service `platform` and skips build-only services. | No pull-policy selection or option to continue after a pull failure. |
 | `ps` | Partial | Lists running project containers with name, image, status and published ports. `-a`/`--all` includes stopped containers. Uses project/service labels, falling back to names for containers without project labels. | No JSON output, quiet mode or status-filter option. Service selection uses the shared dependency resolver, so selecting a service also includes its dependencies. |
+| `port` | Partial | Run `container-compose port SERVICE PRIVATE_PORT` to print the published host address and port for a running service. Use `--protocol udp` to look up a UDP port. | Supports one container per service. |
 | `images` | Partial | Lists service, repository, tag, image ID and size. Uses `<service>:latest` for builds without an explicit image name. Looks up ID and size from local images. | Lists configured service images rather than inspecting the images attached to existing containers. Unavailable local details stay blank. Local matching does not check platform and can match another registry by a short image name. Digest references are split as repository/tag. No JSON or quiet output. Service selection also includes dependencies. |
 | `version` | Supported | Prints the Container-Compose version. | - |
 | `run`, `logs`, `exec`, `start`, `stop`, `restart`, `config`, `watch` | Unsupported | - | These subcommands are not implemented. Use Apple Container directly where appropriate. |
@@ -86,7 +87,7 @@ See the [Compose specification](https://compose-spec.github.io/compose-spec/spec
 
 - A Mac with Apple silicon. The package targets macOS 15 or later; macOS 26.0 or later is recommended and required for custom networks and container-to-container networking.
 - [Apple Container](https://github.com/apple/container) installed, with its system running for container operations (`container system start`).
-- For source builds: Git and a Swift 6.1 or later toolchain, available through [Xcode](https://developer.apple.com/xcode/resources/).
+- For source builds: Git and a Swift 6.4 or later toolchain, available through [Xcode](https://developer.apple.com/xcode/resources/).
 
 ### Installation
 

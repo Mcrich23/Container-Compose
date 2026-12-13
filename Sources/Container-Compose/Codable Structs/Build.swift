@@ -1,3 +1,4 @@
+import Foundation
 //===----------------------------------------------------------------------===//
 // Copyright © 2025 Morris Richman and the Container-Compose project authors. All rights reserved.
 //
@@ -50,12 +51,13 @@ public struct Build: Codable, Hashable {
             } else if let entries = try? keyedContainer.decode([String].self, forKey: .args) {
                 self.args = try parseBuildArgumentEntries(entries)
             } else {
-                self.args = try keyedContainer.decode([String: String?].self, forKey: .args)
-                for key in self.args?.keys ?? Dictionary<String, String?>().keys {
+                let args = try keyedContainer.decode([String: String?].self, forKey: .args)
+                for key in args.keys {
                     guard !key.isEmpty, !key.contains("=") else {
                         throw DecodingError.dataCorruptedError(forKey: .args, in: keyedContainer, debugDescription: "Invalid build argument name")
                     }
                 }
+                self.args = args
             }
             self.target = try keyedContainer.decodeIfPresent(String.self, forKey: .target)
         }
@@ -78,8 +80,10 @@ func parseBuildArgumentEntries(_ entries: [String]) throws -> [String: String?] 
     return result
 }
 
-enum BuildArgumentError: Error {
+enum BuildArgumentError: LocalizedError {
     case invalidName
+
+    var errorDescription: String? { "Build arguments need a name. Use NAME or NAME=value." }
 }
 
 /// Resolves inherited arguments after CLI overrides, omitting missing values so Dockerfile defaults apply.

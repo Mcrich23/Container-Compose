@@ -24,11 +24,6 @@ import TestHelpers
 @Suite("Compose Up Tests - Real-World Compose Files", .containerDependent, .serialized)
 struct ComposeUpTests {
     
-    func stopInstance(location: URL) async throws {
-        var composeDown = try ComposeDown.parse(["--cwd", location.path(percentEncoded: false)])
-        try await composeDown.run()
-    }
-    
     @Test("Test WordPress with MySQL compose file")
     func testWordPressCompose() async throws {
         let yaml = DockerComposeYamlFiles.dockerComposeYaml1
@@ -37,6 +32,7 @@ struct ComposeUpTests {
         try? FileManager.default.createDirectory(at: tempLocation.deletingLastPathComponent(), withIntermediateDirectories: true)
         try yaml.write(to: tempLocation, atomically: false, encoding: .utf8)
         let folderName = tempLocation.deletingLastPathComponent().lastPathComponent
+        defer { await removeComposeProject(at: tempLocation.deletingLastPathComponent()) }
         
         var composeUp = try ComposeUp.parse(["-d", "--cwd", tempLocation.deletingLastPathComponent().path(percentEncoded: false)])
         try await composeUp.run()
@@ -86,14 +82,13 @@ struct ComposeUpTests {
         
         // Check Volume
         #expect(dbContainer.configuration.mounts.map(\.destination) == ["/var/lib/mysql"])
-        print("")
-        
-        try? await stopInstance(location: tempLocation.deletingLastPathComponent())
     }
 
     @Test("Relative bind mount resolves from the compose file when up runs from the project root")
     func testRelativeBindMountUsesComposeFileDirectory() async throws {
         let projectRoot = URL.temporaryDirectory.appending(path: makeContainerName())
+        let arguments = ["--cwd", projectRoot.path, "-f", "deploy/docker-compose.yaml"]
+        defer { await removeComposeProject(arguments: arguments, directory: projectRoot) }
         let composeDirectory = projectRoot.appending(path: "deploy")
         let dataDirectory = projectRoot.appending(path: "data")
         try FileManager.default.createDirectory(at: composeDirectory, withIntermediateDirectories: true)
@@ -115,81 +110,98 @@ struct ComposeUpTests {
             """
         try yaml.write(to: composeDirectory.appending(path: "docker-compose.yaml"), atomically: true, encoding: .utf8)
 
-        let arguments = ["--cwd", projectRoot.path, "-f", "deploy/docker-compose.yaml"]
-        do {
-            var composeUp = try ComposeUp.parse(["-d"] + arguments)
-            try await composeUp.run()
+        var composeUp = try ComposeUp.parse(["-d"] + arguments)
+        try await composeUp.run()
 
-            let container = try await ContainerClient().get(id: "\(projectRoot.lastPathComponent)-app")
-            #expect(container.status == .running)
-
-            var composeDown = try ComposeDown.parse(arguments)
-            try await composeDown.run()
-        } catch {
-            var composeDown = try? ComposeDown.parse(arguments)
-            try? await composeDown?.run()
-            try? FileManager.default.removeItem(at: projectRoot)
-            throw error
-        }
-        try? FileManager.default.removeItem(at: projectRoot)
+        let container = try await ContainerClient().get(id: "\(projectRoot.lastPathComponent)-app")
+        #expect(container.status == .running)
     }
 
-    // TODO: Reenable
-//        @Test("Test three-tier web application with multiple networks")
-//        func testThreeTierWebAppWithNetworks() async throws {
-//            let yaml = DockerComposeYamlFiles.dockerComposeYaml2
-//    
-//            let tempLocation = URL.temporaryDirectory.appending(path: "\(makeContainerName())/docker-compose.yaml")
-//            try? FileManager.default.createDirectory(at: tempLocation.deletingLastPathComponent(), withIntermediateDirectories: true)
-//            try yaml.write(to: tempLocation, atomically: false, encoding: .utf8)
-//            let folderName = tempLocation.deletingLastPathComponent().lastPathComponent
-//    
-//            var composeUp = try ComposeUp.parse(["-d", "--cwd", tempLocation.deletingLastPathComponent().path(percentEncoded: false)])
-//            try await composeUp.run()
-//    
-//            // Get the containers created by this compose file
-//            let containers = try await ContainerClient().list()
-//                .filter({
-//                    $0.configuration.id.contains(folderName)
-//                })
-//    
-//            guard let nginxContainer = containers.first(where: { $0.configuration.id == "\(folderName)-nginx" }),
-//                  let appContainer = containers.first(where: { $0.configuration.id == "\(folderName)-app" }),
-//                  let dbContainer = containers.first(where: { $0.configuration.id == "\(folderName)-db" }),
-//                  let redisContainer = containers.first(where: { $0.configuration.id == "\(folderName)-redis" })
-//            else {
-//                throw Errors.containerNotFound
-//            }
-//    
-//            // --- NGINX Container ---
-//            #expect(nginxContainer.configuration.image.reference == "docker.io/library/nginx:alpine")
-//            #expect(nginxContainer.configuration.publishedPorts.map({ "\($0.hostAddress):\($0.hostPort):\($0.containerPort)" }) == ["0.0.0.0:80:80"])
-//            #expect(nginxContainer.networks.map(\.hostname).contains("frontend"))
-//    
-//            // --- APP Container ---
-//            #expect(appContainer.configuration.image.reference == "docker.io/library/node:18-alpine")
-//    
-//            let appEnv = parseEnvToDict(appContainer.configuration.initProcess.environment)
-//            #expect(appEnv["NODE_ENV"] == "production")
-//            #expect(appEnv["DATABASE_URL"] == "postgres://\(dbContainer.networks.first!.ipv4Gateway.description):5432/myapp")
-//    
-//            #expect(appContainer.networks.map(\.hostname).sorted() == ["backend", "frontend"])
-//    
-//            // --- DB Container ---
-//            #expect(dbContainer.configuration.image.reference == "docker.io/library/postgres:14-alpine")
-//            let dbEnv = parseEnvToDict(dbContainer.configuration.initProcess.environment)
-//            #expect(dbEnv["POSTGRES_DB"] == "myapp")
-//            #expect(dbEnv["POSTGRES_USER"] == "user")
-//            #expect(dbEnv["POSTGRES_PASSWORD"] == "password")
-//    
-//            // Verify volume mount
-//            #expect(dbContainer.configuration.mounts.map(\.destination) == ["/var/lib/postgresql/"])
-//            #expect(dbContainer.networks.map(\.hostname) == ["backend"])
-//    
-//            // --- Redis Container ---
-//            #expect(redisContainer.configuration.image.reference == "docker.io/library/redis:alpine")
-//            #expect(redisContainer.networks.map(\.hostname) == ["backend"])
-//        }
+    @Test("Test three-tier web application with multiple networks")
+    func testThreeTierWebAppWithNetworks() async throws {
+        // Network names aren't scoped to the project, and cleanup deletes the
+        // networks a compose file declares, so these must not collide with
+        // networks already on the machine.
+        let id = UUID().uuidString.prefix(8).lowercased()
+        let frontend = "cc-test-\(id)-frontend"
+        let backend = "cc-test-\(id)-backend"
+        let yaml = """
+            services:
+              nginx:
+                image: nginx:alpine
+                ports:
+                  - "127.0.0.1:18083:80"
+                depends_on:
+                  - app
+                networks:
+                  - frontend
+              app:
+                image: node:18-alpine
+                command: ["node", "-e", "setInterval(() => {}, 1000)"]
+                environment:
+                  NODE_ENV: production
+                  DATABASE_URL: postgres://db:5432/myapp
+                depends_on:
+                  - db
+                  - redis
+                networks:
+                  - frontend
+                  - backend
+              db:
+                image: postgres:14-alpine
+                environment:
+                  POSTGRES_DB: myapp
+                  POSTGRES_USER: user
+                  POSTGRES_PASSWORD: password
+                  # Container volumes have a lost+found directory at their
+                  # root, and initdb refuses a non-empty data directory.
+                  PGDATA: /var/lib/postgresql/data/pgdata
+                volumes:
+                  - db-data:/var/lib/postgresql/data
+                networks:
+                  - backend
+              redis:
+                image: redis:alpine
+                networks:
+                  - backend
+            volumes:
+              db-data:
+            networks:
+              frontend:
+                name: \(frontend)
+              backend:
+                name: \(backend)
+            """
+        let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
+
+        var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
+        try await composeUp.run()
+
+        let client = ContainerClient()
+        let nginx = try await client.get(id: "\(project.name)-nginx")
+        let app = try await client.get(id: "\(project.name)-app")
+        let db = try await client.get(id: "\(project.name)-db")
+        let redis = try await client.get(id: "\(project.name)-redis")
+
+        // Each service joins only the networks it lists, under their `name`.
+        #expect(nginx.networks.map(\.network) == [frontend])
+        #expect(app.networks.map(\.network).sorted() == [backend, frontend])
+        #expect(db.networks.map(\.network) == [backend])
+        #expect(redis.networks.map(\.network) == [backend])
+
+        #expect(nginx.configuration.publishedPorts.map { "\($0.hostAddress):\($0.hostPort):\($0.containerPort)" } == ["127.0.0.1:18083:80"])
+
+        let appEnv = parseEnvToDict(app.configuration.initProcess.environment)
+        #expect(appEnv["NODE_ENV"] == "production")
+        #expect(appEnv["DATABASE_URL"] == "postgres://db:5432/myapp")
+
+        #expect(db.configuration.mounts.map(\.destination) == ["/var/lib/postgresql/data"])
+
+        for container in [nginx, app, db, redis] {
+            #expect(container.status == .running, "\(container.id) is \(container.status)")
+        }
+    }
     
     //    @Test("Parse development environment with build")
     //    func parseDevelopmentEnvironment() throws {
@@ -242,6 +254,7 @@ struct ComposeUpTests {
         try? FileManager.default.createDirectory(at: tempLocation.deletingLastPathComponent(), withIntermediateDirectories: true)
         try yaml.write(to: tempLocation, atomically: false, encoding: .utf8)
         let folderName = tempLocation.deletingLastPathComponent().lastPathComponent
+        defer { await removeComposeProject(at: tempLocation.deletingLastPathComponent()) }
         
         var composeUp = try ComposeUp.parse(["-d", "--cwd", tempLocation.deletingLastPathComponent().path(percentEncoded: false)])
         try await composeUp.run()
@@ -286,8 +299,6 @@ struct ComposeUpTests {
         // App isn't set to run long term
         #expect(webContainer.status == .running)
         #expect(dbContainer.status == .running)
-        
-        try? await stopInstance(location: tempLocation.deletingLastPathComponent())
     }
     
     @Test("Test container created with non-default CPU and memory limits")
@@ -308,6 +319,7 @@ struct ComposeUpTests {
         try? FileManager.default.createDirectory(at: tempLocation.deletingLastPathComponent(), withIntermediateDirectories: true)
         try yaml.write(to: tempLocation, atomically: false, encoding: .utf8)
         let folderName = tempLocation.deletingLastPathComponent().lastPathComponent
+        defer { await removeComposeProject(at: tempLocation.deletingLastPathComponent()) }
         
         var composeUp = try ComposeUp.parse(["-d", "--cwd", tempLocation.deletingLastPathComponent().path(percentEncoded: false)])
         try await composeUp.run()
@@ -321,8 +333,6 @@ struct ComposeUpTests {
         
         #expect(appContainer.configuration.resources.cpus == 1)
         #expect(appContainer.configuration.resources.memoryInBytes == 512.mib())
-        
-        try? await stopInstance(location: tempLocation.deletingLastPathComponent())
     }
     
     @Test("Test compose up with explicit IP port mapping")
@@ -337,6 +347,7 @@ struct ComposeUpTests {
             """
         
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
         
         var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
         try await composeUp.run()
@@ -363,8 +374,6 @@ struct ComposeUpTests {
         
         #expect(containers.count == 1)
         #expect(containers.filter({ $0.status == .stopped }).count == 1)
-        
-        try? await stopInstance(location: project.base)
     }
     
     // A locally-built image whose reference contains a `/` (e.g. `myorg/foo:local`)
@@ -386,6 +395,7 @@ struct ComposeUpTests {
               dockerfile: Dockerfile
         """
         let buildProject = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: buildYaml)
+        defer { await removeComposeProject(at: buildProject.base, images: [imageRef]) }
         let dockerfilePath = buildProject.base.appending(path: "Dockerfile").path(percentEncoded: false)
         try "FROM alpine:latest".write(toFile: dockerfilePath, atomically: false, encoding: .utf8)
 
@@ -405,6 +415,7 @@ struct ComposeUpTests {
             command: ["sleep", "30"]
         """
         let upProject = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: upYaml)
+        defer { await removeComposeProject(at: upProject.base) }
 
         var composeUp = try ComposeUp.parse([
             "-d", "--cwd", upProject.base.path(percentEncoded: false),
@@ -414,8 +425,6 @@ struct ComposeUpTests {
         let containers = try await ContainerClient().list()
             .filter { $0.configuration.id == "\(upProject.name)-app" }
         #expect(containers.count == 1)
-
-        try? await stopInstance(location: upProject.base)
     }
 
     @Test("up builds the selected Dockerfile stage")
@@ -432,16 +441,7 @@ struct ComposeUpTests {
               target: selected
         """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
-        defer {
-            // Clean up only this test's uniquely named container and image, even after a failure.
-            for arguments in [["delete", "--force", identifier], ["image", "delete", "--force", image]] {
-                let cleanup = Process()
-                cleanup.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-                cleanup.arguments = ["container"] + arguments
-                if (try? cleanup.run()) != nil { cleanup.waitUntilExit() }
-            }
-            try? FileManager.default.removeItem(at: project.base)
-        }
+        defer { await removeComposeProject(at: project.base, images: [image]) }
         let dockerfile = """
         FROM alpine:3.20 AS selected
         CMD ["sleep", "600"]
@@ -464,6 +464,7 @@ struct ComposeUpTests {
         let explicitName = "container-compose-test-\(makeContainerName())"
         let yaml = DockerComposeYamlFiles.dockerComposeYaml10(containerName: explicitName)
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
 
         var composeUp = try ComposeUp.parse([
             "-d", "--cwd", project.base.path(percentEncoded: false),
@@ -492,8 +493,6 @@ struct ComposeUpTests {
             labels["com.docker.compose.service"] != "should-be-overridden",
             "com.docker.compose.service should be overridden by the stamped value"
         )
-
-        try? await stopInstance(location: project.base)
     }
 
     // Regression: `waitUntilServiceIsHealthy` used to rebuild its target as
@@ -515,6 +514,7 @@ struct ComposeUpTests {
               retries: 2
         """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
 
         var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
         // On the bug this throws healthcheckFailed("web") after exhausting retries.
@@ -522,8 +522,6 @@ struct ComposeUpTests {
 
         let container = try await ContainerClient().get(id: explicitName)
         #expect(container.status == .running)
-
-        try? await stopInstance(location: project.base)
     }
 
     enum Errors: Error {
