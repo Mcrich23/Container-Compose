@@ -59,13 +59,7 @@ struct ComposeBuildTests {
         RUN test "$TARGETOS" = linux && test "$TARGETARCH" = arm64 && test -z "$TARGETVARIANT"
         """
         let project = try writeBuildProject(yaml: yaml, dockerfile: dockerfile)
-        defer {
-            let cleanup = Process()
-            cleanup.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            cleanup.arguments = ["container", "image", "delete", "--force", image]
-            if (try? cleanup.run()) != nil { cleanup.waitUntilExit() }
-            try? FileManager.default.removeItem(at: project.base)
-        }
+        defer { await removeComposeProject(at: project.base, images: [image]) }
         var build = try ComposeBuild.parse(["--cwd", project.base.path(percentEncoded: false)])
         try await build.run()
         #expect(try await imageExists(named: image))
@@ -82,6 +76,7 @@ struct ComposeBuildTests {
         """
 
         let project = try writeBuildProject(yaml: yaml)
+        defer { await removeComposeProject(at: project.base, images: ["simple:latest"]) }
 
         var composeBuild = try ComposeBuild.parse([
             "--cwd", project.base.path(percentEncoded: false),
@@ -103,6 +98,7 @@ struct ComposeBuildTests {
         """
 
         let project = try writeBuildProject(yaml: yaml)
+        defer { await removeComposeProject(at: project.base, images: ["compose-build-test-tagged:latest"]) }
 
         var composeBuild = try ComposeBuild.parse([
             "--cwd", project.base.path(percentEncoded: false),
@@ -127,6 +123,7 @@ struct ComposeBuildTests {
         """
 
         let project = try writeBuildProject(yaml: yaml)
+        defer { await removeComposeProject(at: project.base, images: ["included:latest"]) }
 
         var composeBuild = try ComposeBuild.parse([
             "--cwd", project.base.path(percentEncoded: false),
@@ -159,6 +156,7 @@ struct ComposeBuildTests {
         """
 
         let project = try writeBuildProject(yaml: yaml)
+        defer { await removeComposeProject(at: project.base, images: ["app:latest", "worker:latest"]) }
 
         var composeBuild = try ComposeBuild.parse([
             "--cwd", project.base.path(percentEncoded: false),
@@ -191,6 +189,7 @@ struct ComposeBuildTests {
         """
 
         let project = try writeBuildProject(yaml: yaml, dockerfile: dockerfile)
+        defer { await removeComposeProject(at: project.base, images: ["compose-build-test-args:latest"]) }
 
         var composeBuild = try ComposeBuild.parse([
             "--cwd", project.base.path(percentEncoded: false),
@@ -211,6 +210,7 @@ struct ComposeBuildTests {
         """
 
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
 
         var composeBuild = try ComposeBuild.parse([
             "--cwd", project.base.path(percentEncoded: false),
@@ -232,6 +232,7 @@ struct ComposeBuildTests {
         """
 
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base, images: ["ctxsub:latest"]) }
 
         // Dockerfile lives inside the context dir, NOT next to the compose file.
         let subDir = project.base.appending(path: "sub")
@@ -264,6 +265,11 @@ struct ComposeBuildTests {
         let composeDir = project.base.appending(path: "compose-dir")
         try FileManager.default.createDirectory(at: composeDir, withIntermediateDirectories: true)
         let movedCompose = composeDir.appending(path: "docker-compose.yaml")
+        defer {
+            await removeComposeProject(
+                arguments: ["--cwd", composeDir.path(percentEncoded: false)],
+                images: ["ctxsibling:latest"], directory: project.base)
+        }
         try FileManager.default.moveItem(at: project.url, to: movedCompose)
 
         let subDir = project.base.appending(path: "sub")
@@ -291,6 +297,7 @@ struct ComposeBuildTests {
         """
 
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base, images: ["ctxcustom:latest"]) }
 
         let buildDir = project.base.appending(path: "build")
         try FileManager.default.createDirectory(at: buildDir, withIntermediateDirectories: true)

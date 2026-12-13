@@ -51,13 +51,9 @@ struct ForegroundWaitCpuTests {
     /// Threshold of 50,000 µs of *incremental* cost gives ~4× headroom while
     /// still reliably catching a single core's worth of busy-loop work.
     ///
-    /// Side effect: this test leaks one suspended task per invocation
-    /// (`runForegroundUntilStopped` is `-> Never` and the suspended task can't be
-    /// cancelled from outside). The leak is bounded — each leaked task holds only
-    /// its stack — and is cleaned up when the test process exits.
     @Test("foreground wait does not pin a CPU core (regression for #27)")
     func foregroundWaitDoesNotPinCpu() async throws {
-        let composeUp = ComposeUp()
+        let session = ForegroundSession()
 
         // Baseline: ambient CPU consumed by the whole process over an idle
         // 200ms window (no foreground-wait task running), to calibrate against
@@ -68,12 +64,10 @@ struct ForegroundWaitCpuTests {
 
         let before = userCpuMicroseconds()
 
-        // Detached so cancellation propagation from the test doesn't reach it
-        // (it wouldn't matter — the function ignores cancellation by contract —
-        // but this makes the leak explicit rather than incidental).
-        Task.detached {
-            await composeUp.runForegroundUntilStopped(containerTargets: [])
+        let wait = Task {
+            try await session.run { try await session.waitForContainers() }
         }
+        defer { wait.cancel() }
 
         try await Task.sleep(nanoseconds: 200_000_000)  // 200ms
 

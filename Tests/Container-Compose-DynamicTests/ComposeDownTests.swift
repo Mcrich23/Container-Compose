@@ -35,6 +35,12 @@ struct ComposeDownTests {
         let external = "\(project.name)_external"
         try "services: {}\nvolumes:\n  external:\n    name: \(external)\n    external: true\n".write(to: project.url, atomically: true, encoding: .utf8)
         let networkClient = NetworkClient()
+        defer {
+            try? await networkClient.delete(id: owned)
+            try? await ClientVolume.delete(name: owned)
+            try? await ClientVolume.delete(name: legacy)
+            try? await ClientVolume.delete(name: external)
+        }
         _ = try await networkClient.create(configuration: NetworkConfiguration(
             name: owned, mode: .nat,
             labels: ResourceLabels(ComposeResources.labels(project: project.name)),
@@ -42,23 +48,13 @@ struct ComposeDownTests {
         _ = try await ClientVolume.create(name: owned, labels: ComposeResources.labels(project: project.name))
         _ = try await ClientVolume.create(name: legacy)
         _ = try await ClientVolume.create(name: external, labels: ComposeResources.labels(project: project.name))
-        do {
-            let down = try ComposeDown.parse(["--cwd", project.base.path, "--volumes"])
-            try await down.run()
-            #expect(try await networkClient.list().allSatisfy { $0.id != owned })
-            let volumes = try await ClientVolume.list()
-            #expect(!volumes.contains { $0.name == owned })
-            #expect(volumes.contains { $0.name == legacy })
-            #expect(volumes.contains { $0.name == external })
-        } catch {
-            try? await networkClient.delete(id: owned)
-            try? await ClientVolume.delete(name: owned)
-            try? await ClientVolume.delete(name: legacy)
-            try? await ClientVolume.delete(name: external)
-            throw error
-        }
-        try await ClientVolume.delete(name: legacy)
-        try await ClientVolume.delete(name: external)
+        let down = try ComposeDown.parse(["--cwd", project.base.path, "--volumes"])
+        try await down.run()
+        #expect(try await networkClient.list().allSatisfy { $0.id != owned })
+        let volumes = try await ClientVolume.list()
+        #expect(!volumes.contains { $0.name == owned })
+        #expect(volumes.contains { $0.name == legacy })
+        #expect(volumes.contains { $0.name == external })
     }
 
     @Test("Reverse teardown preserves resources attached to an inactive service")
@@ -86,44 +82,43 @@ struct ComposeDownTests {
               data: {}
             """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
-        do {
-            var up = try ComposeUp.parse(["--cwd", project.base.path, "--profile", "keep", "-d"])
-            try await up.run()
-            let deadline = Date().addingTimeInterval(30)
-            while (!FileManager.default.fileExists(atPath: marker.appending(path: "base").path)
-                   || !FileManager.default.fileExists(atPath: marker.appending(path: "dependent").path)), Date() < deadline {
-                try await Task.sleep(for: .milliseconds(100))
-            }
-            let down = try ComposeDown.parse(["--cwd", project.base.path, "--volumes", "--remove-orphans"])
-            try await down.run()
-            let order = try String(contentsOf: marker.appending(path: "order"), encoding: .utf8)
-            #expect(order.split(separator: "\n") == ["dependent", "base"])
-            let survivors = try await ContainerClient().list().filter {
-                $0.configuration.labels["com.docker.compose.project"] == project.name
-            }
-            #expect(survivors.count == 1)
-            #expect(survivors.first?.configuration.labels["com.docker.compose.service"] == "survivor")
-            let remainingVolumes = try await ClientVolume.list().filter {
-                ComposeResources.owns($0.labels, project: project.name)
-            }
-            #expect(remainingVolumes.map(\.name) == ["\(project.name)_data"])
-            let network = ComposeResources.networkName("default", config: nil, project: project.name)
-            #expect(try await NetworkClient().list().contains { $0.id == network })
-        } catch {
-            let cleanup = try ComposeDown.parse(["--cwd", project.base.path, "--profile", "keep", "--volumes"])
-            try? await cleanup.run()
-            try? FileManager.default.removeItem(at: project.base)
-            throw error
+        defer {
+            await removeComposeProject(arguments: ["--cwd", project.base.path, "--profile", "keep"], directory: project.base)
         }
-        let cleanup = try ComposeDown.parse(["--cwd", project.base.path, "--profile", "keep", "--volumes"])
-        try await cleanup.run()
-        try FileManager.default.removeItem(at: project.base)
+        var up = try ComposeUp.parse(["--cwd", project.base.path, "--profile", "keep", "-d"])
+        try await up.run()
+        let deadline = Date().addingTimeInterval(30)
+        while (!FileManager.default.fileExists(atPath: marker.appending(path: "base").path)
+               || !FileManager.default.fileExists(atPath: marker.appending(path: "dependent").path)), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let down = try ComposeDown.parse(["--cwd", project.base.path, "--volumes", "--remove-orphans"])
+        try await down.run()
+        let order = try String(contentsOf: marker.appending(path: "order"), encoding: .utf8)
+        #expect(order.split(separator: "\n") == ["dependent", "base"])
+        let survivors = try await ContainerClient().list().filter {
+            $0.configuration.labels["com.docker.compose.project"] == project.name
+        }
+        #expect(survivors.count == 1)
+        #expect(survivors.first?.configuration.labels["com.docker.compose.service"] == "survivor")
+        let remainingVolumes = try await ClientVolume.list().filter {
+            ComposeResources.owns($0.labels, project: project.name)
+        }
+        #expect(remainingVolumes.map(\.name) == ["\(project.name)_data"])
+        let network = ComposeResources.networkName("default", config: nil, project: project.name)
+        #expect(try await NetworkClient().list().contains { $0.id == network })
     }
 
     @Test("What goes up must come down - two containers")
     func testUpAndDownComplex() async throws {
-        let yaml = DockerComposeYamlFiles.dockerComposeYaml1.replacingOccurrences(of: "    ports:\n      - \"8080:80\"\n", with: "")
+        // Suites run in parallel, and the WordPress test in `ComposeUpTests`
+        // publishes host port 8080 from the same fixture, so this copy uses
+        // a different host port.
+        let yaml = DockerComposeYamlFiles.dockerComposeYaml1
+            .replacingOccurrences(of: "\"8080:80\"", with: "\"18084:80\"")
+        #expect(yaml != DockerComposeYamlFiles.dockerComposeYaml1, "Fixture's 8080:80 port mapping changed")
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
 
         var composeUp = try ComposeUp.parse([
             "-d", "--cwd", project.base.path(percentEncoded: false),
@@ -178,19 +173,8 @@ struct ComposeDownTests {
                   - \(markerDirectory.path):/marker
             """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
-        // Failure-safe cleanup: `defer` cannot `await`, so force-delete via
-        // sync `Process` (covers running containers too). Uses the same
-        // candidate names `down` stops so a throw before/after `down`
-        // never leaks the infinite-loop container. Best-effort, never throws.
-        defer {
-            let ids = ComposeProject.candidateContainerNames(
-                serviceName: "app",
-                service: Service(image: "alpine:latest"),
-                projectName: project.name
-            )
-            forceDeleteContainers(ids: ids)
-            try? FileManager.default.removeItem(at: project.base)
-        }
+        // Deletes the infinite-loop container even when the test throws before `down`.
+        defer { await removeComposeProject(at: project.base) }
 
         var composeUp = try ComposeUp.parse([
             "-d", "--cwd", project.base.path(percentEncoded: false),
@@ -222,6 +206,7 @@ struct ComposeDownTests {
 
         let yaml = DockerComposeYamlFiles.dockerComposeYaml9(containerName: containerName)
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
 
         var composeUp = try ComposeUp.parse([
             "-d", "--cwd", project.base.path(percentEncoded: false),
@@ -252,20 +237,6 @@ struct ComposeDownTests {
         #expect(
             containers.isEmpty,
             "Expected container \(containerName) to be removed")
-    }
-
-    /// Synchronously force-delete containers by ID. Sync so it can run in
-    /// `defer` (which cannot `await`); mirrors `ComposeUpDnsTests` cleanup.
-    private func forceDeleteContainers(ids: [String]) {
-        for id in ids {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = ["container", "delete", "-f", id]
-            process.standardOutput = Pipe()
-            process.standardError = Pipe()
-            try? process.run()
-            process.waitUntilExit()
-        }
     }
 
     enum Errors: Error {
