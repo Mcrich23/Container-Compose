@@ -24,11 +24,6 @@ import Testing
 @Suite("Compose Port Tests", .containerDependent, .serialized)
 struct ComposePortTests {
 
-    func stopInstance(location: URL) async throws {
-        var composeDown = try ComposeDown.parse(["--cwd", location.path(percentEncoded: false)])
-        try await composeDown.run()
-    }
-
     @Test("port reports the published endpoint of a running service")
     func reportsPublishedEndpoint() async throws {
         let yaml = """
@@ -39,6 +34,7 @@ struct ComposePortTests {
                   - "127.0.0.1:18082:80"
             """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
         let cwd = project.base.path(percentEncoded: false)
 
         var composeUp = try ComposeUp.parse(["-d", "--cwd", cwd])
@@ -53,7 +49,8 @@ struct ComposePortTests {
         let udp = try ComposePort.parse(["web", "80", "--protocol", "udp", "--cwd", cwd])
         await #expect(throws: (any Error).self) { try await udp.publishedEndpoint() }
 
-        try? await stopInstance(location: project.base)
+        let down = try ComposeDown.parse(["--cwd", cwd])
+        try await down.run()
 
         // A stopped service has no running container to report.
         await #expect(throws: (any Error).self) { try await tcp.publishedEndpoint() }

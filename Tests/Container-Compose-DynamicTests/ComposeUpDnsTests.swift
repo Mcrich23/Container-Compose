@@ -80,15 +80,13 @@ struct ComposeUpDnsTests {
               retries: 3
         """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
         let projectName = project.base.lastPathComponent
         let appID = "\(projectName)-app"
         let dbID = "\(projectName)-db"
 
-        var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path])
+        var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
         try await composeUp.run()
-        defer {
-            try? await stopInstance(location: project.base)
-        }
 
         #expect(containerExec(appID, ["id", "-u"])?.trimmingCharacters(in: .whitespacesAndNewlines) == "65534")
         #expect(containerExec(appID, ["getent", "hosts", "db"]) != nil)
@@ -121,9 +119,6 @@ struct ComposeUpDnsTests {
 
         var composeUp = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
         try await composeUp.run()
-        defer {
-            try? await stopInstance(location: project.base)
-        }
 
         let appID = "app.\(Self.testDomain)"
         let dbID = "db.\(Self.testDomain)"
