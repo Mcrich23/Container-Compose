@@ -81,7 +81,7 @@ struct ComposeDoctor: ParsableCommand {
     ///   or the version is older than ``minimumVersion``.
     static func checkVersion(_ response: String) throws -> String {
         guard let match = response.wholeMatch(
-            of: /container CLI version ([0-9]+\.[0-9]+\.[0-9]+[^\s]*)(?: \([^\r\n]*\))?/
+            of: /container CLI version (\S+)(?: \([^\r\n]*\))?/
         ), let installed = SemanticVersion(String(match.1)),
               let minimum = SemanticVersion(Self.minimumVersion)
         else {
@@ -114,13 +114,26 @@ struct SemanticVersion: Comparable {
     /// - Returns: `nil` when the version doesn't have exactly three numeric
     ///   components.
     init?(_ string: String) {
-        let withoutBuild = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)[0]
-        let parts = withoutBuild.split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
-        let fields = parts[0].split(separator: ".", omittingEmptySubsequences: false)
+        let sections = string.split(separator: "+", maxSplits: 1, omittingEmptySubsequences: false)
+        let version = sections[0].split(separator: "-", maxSplits: 1, omittingEmptySubsequences: false)
+        guard version.dropFirst().allSatisfy({ Self.validIdentifiers($0, prerelease: true) }),
+              sections.dropFirst().allSatisfy({ Self.validIdentifiers($0, prerelease: false) }) else { return nil }
+        let fields = version[0].split(separator: ".", omittingEmptySubsequences: false)
         let numbers = fields.compactMap { Int($0) }
-        guard fields.count == 3, numbers.count == 3 else { return nil }
+        guard fields.count == 3, numbers.count == 3,
+              numbers.map(String.init).joined(separator: ".") == version[0] else { return nil }
         components = numbers
-        isPrerelease = parts.count > 1
+        isPrerelease = version.count > 1
+    }
+
+    private static func validIdentifiers(_ suffix: Substring, prerelease: Bool) -> Bool {
+        suffix.split(separator: ".", omittingEmptySubsequences: false).allSatisfy { part in
+            guard part.wholeMatch(of: /[0-9A-Za-z-]+/) != nil else { return false }
+            if prerelease, part.count > 1, part.first == "0", part.allSatisfy(\.isNumber) {
+                return false
+            }
+            return true
+        }
     }
 
     static func < (lhs: SemanticVersion, rhs: SemanticVersion) -> Bool {

@@ -34,6 +34,11 @@ struct ComposeDoctorTests {
         "container CLI version 1.7.0",
         "container CLI version 1.7.1-rc.1",
         "container CLI version 0.9.9",
+        "container CLI version 1.8.0+",
+        "container CLI version 1.8.0-rc..1",
+        "container CLI version 1.8.0-01",
+        "container CLI version 1.08.0",
+        "container CLI version 1.8.0+bad!",
         "unexpected output",
     ])
     func rejectsOlderOrUnreadableVersions(_ response: String) {

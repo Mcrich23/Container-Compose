@@ -497,8 +497,7 @@ public struct Service: Codable, Hashable {
     /// Validates that every explicitly requested service name exists among the
     /// services defined in the compose file. Mirrors `docker compose up <svc>`,
     /// which fails with "no such service: <svc>" rather than silently selecting
-    /// nothing — the latter previously left a foreground `up` hanging forever
-    /// (see `ComposeUp.runForegroundUntilStopped`).
+    /// nothing — the latter previously left a foreground `up` hanging forever.
     /// - Parameters:
     ///   - requested: Service names passed on the command line (may be empty).
     ///   - defined: All services declared in the compose file.
