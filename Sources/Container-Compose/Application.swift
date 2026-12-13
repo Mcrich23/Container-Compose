@@ -19,7 +19,7 @@ import ArgumentParser
 
 public struct Main: AsyncParsableCommand {
     private static let commandName: String = "container-compose"
-    private static let version: String = "1.3.0"
+    private static let version: String = "1.3.1"
     public static var versionString: String {
         "\(commandName) version \(version)"
     }
@@ -33,6 +33,7 @@ public struct Main: AsyncParsableCommand {
             ComposeBuild.self,
             ComposePull.self,
             ComposePs.self,
+            ComposePort.self,
             ComposeImages.self,
             Version.self
         ])
