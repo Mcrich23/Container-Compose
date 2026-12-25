@@ -30,8 +30,8 @@ import Foundation
 ///
 /// Runs `down` with `arguments`, then deletes, in order:
 ///
-/// 1. The project's containers, which `down` only stops. They're found by the
-///    compose project label or by the names `up` gives each service,
+/// 1. Any leftover project containers `down` did not remove. They're found by
+///    the compose project label or by the names `up` gives each service,
 ///    including `container_name`.
 /// 2. The project's named volumes, using the names `up` creates them under.
 /// 3. The project's top-level networks.
@@ -61,15 +61,18 @@ func removeComposeProject(arguments: [String], images: [String] = [], directory:
     if let project {
         let client = ContainerClient()
         let containers = (try? await client.list()) ?? []
-        for container in containers where project.services.contains(where: {
-            $0.matches(containerID: container.id, labels: container.configuration.labels, projectName: project.projectName)
-        }) {
+        for container in containers where
+            container.configuration.labels["com.docker.compose.project"] == project.projectName
+            || project.services.contains(where: {
+                $0.matches(containerID: container.id, labels: container.configuration.labels, projectName: project.projectName)
+            })
+        {
             try? await client.delete(id: container.id, force: true)
         }
 
         // Volumes and networks can't be deleted while a container uses them,
         // so they go after the containers.
-        for volume in namedVolumes(of: project) {
+        for volume in composeProjectNamedVolumeNames(compose: project.compose, projectName: project.projectName) {
             try? await ClientVolume.delete(name: volume)
         }
         let networks = NetworkClient()
@@ -104,28 +107,6 @@ private func normalizedImageReference(_ reference: String) -> String {
         return reference
     }
     return "docker.io/\(reference)"
-}
-
-/// The names `up` creates the project's named volumes under: every
-/// non-external top-level volume, plus named sources in service `volumes`
-/// entries. Bind mounts are skipped.
-private func namedVolumes(of project: ComposeProject) -> Set<String> {
-    let definitions = project.compose.volumes ?? [:]
-    var sources = Set(definitions.keys)
-    for service in project.compose.services.values.compactMap({ $0 }) {
-        for entry in service.volumes ?? [] {
-            guard let source = entry.split(separator: ":", maxSplits: 1).first.map(String.init) else { continue }
-            // Matches how `up` tells bind mounts from named volumes.
-            if !source.contains("/"), !source.hasPrefix(".") {
-                sources.insert(source)
-            }
-        }
-    }
-    return Set(sources.compactMap { source in
-        let definition = definitions[source] ?? nil
-        guard definition?.external?.isExternal != true else { return nil }
-        return composeNamedVolumeName(source: source, projectName: project.projectName, volumeDefinition: definition)
-    })
 }
 
 /// The names `up` creates the project's top-level networks under: each
