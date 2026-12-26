@@ -83,7 +83,7 @@ public struct ComposeDown: AsyncParsableCommand {
         }
 
         try await stop(project)
-        try await ComposeResources.cleanup(project: project, volumes: volumes)
+        try await ComposeResources.cleanup(project: project, volumes: volumes, wholeProject: services.isEmpty)
     }
 
     private func stop(_ project: ComposeProject) async throws {

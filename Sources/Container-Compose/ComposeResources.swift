@@ -8,6 +8,7 @@ enum ComposeResources {
 
     static func labels(project: String, existing: [String: String] = [:]) -> [String: String] {
         var labels = existing
+        labels[anonymousServiceKey] = nil
         labels[ownerKey] = "true"
         labels[projectKey] = project
         return labels
@@ -24,7 +25,45 @@ enum ComposeResources {
         return config?.name ?? "\(project)_\(key)".lowercased()
     }
 
-    static func cleanup(project: ComposeProject, volumes: Bool) async throws {
+    static let anonymousServiceKey = "io.container-compose.anonymous-volume-service"
+
+    /// An inactive service can still need its data even when it has no container.
+    /// Compare resolved names so two keys pointing to the same volume stay together.
+    struct VolumeSelection {
+        private let selectedServices: Set<String>
+        private let wholeProject: Bool
+        private var selected = Set<String>()
+        private var protected = Set<String>()
+
+        init(compose: DockerCompose, projectName: String, selectedServices: Set<String>, wholeProject: Bool) {
+            self.selectedServices = selectedServices
+            self.wholeProject = wholeProject
+            for (serviceName, service) in compose.services {
+                for mount in service?.volumes ?? [] {
+                    guard let separator = mount.firstIndex(of: ":") else { continue }
+                    let source = String(mount[..<separator])
+                    guard !source.isEmpty, !source.contains("/"), !source.hasPrefix(".") else { continue }
+                    let name = composeNamedVolumeName(
+                        source: source, projectName: projectName, volumeDefinition: compose.volumes?[source] ?? nil)
+                    if selectedServices.contains(serviceName) {
+                        selected.insert(name)
+                    } else {
+                        protected.insert(name)
+                    }
+                }
+            }
+        }
+
+        func includes(_ name: String, anonymousService: String?) -> Bool {
+            guard !protected.contains(name) else { return false }
+            if let anonymousService {
+                return selectedServices.contains(anonymousService)
+            }
+            return wholeProject || selected.contains(name)
+        }
+    }
+
+    static func cleanup(project: ComposeProject, volumes: Bool, wholeProject: Bool = true) async throws {
         let survivors = try await ContainerClient().list()
         let attachedNetworks = Set(survivors.flatMap { $0.configuration.networks.map(\.network) })
         let attachedVolumes = Set(survivors.flatMap { container in
@@ -58,7 +97,11 @@ enum ComposeResources {
         let configuredVolumes = Set((project.compose.volumes ?? [:]).map { key, config in
             composeNamedVolumeName(source: key, projectName: project.projectName, volumeDefinition: config)
         })
+        let selection = VolumeSelection(
+            compose: project.compose, projectName: project.projectName,
+            selectedServices: Set(project.services.map(\.serviceName)), wholeProject: wholeProject)
         for volume in try await ClientVolume.list() {
+            guard selection.includes(volume.name, anonymousService: volume.labels[anonymousServiceKey]) else { continue }
             guard !externalVolumes.contains(volume.name), !attachedVolumes.contains(volume.name), !mountSources.contains(volume.source) else { continue }
             guard owns(volume.labels, project: project.projectName) else {
                 if volume.name.hasPrefix(project.projectName + "_") || configuredVolumes.contains(volume.name) {

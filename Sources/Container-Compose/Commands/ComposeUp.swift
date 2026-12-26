@@ -787,7 +787,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         // Add volume mounts
         if let volumes = service.volumes {
             for volume in volumes {
-                let args = try await configVolume(volume, from: dockerCompose)
+                let args = try await configVolume(volume, serviceName: serviceName, from: dockerCompose)
                 runCommandArgs.append(contentsOf: args)
             }
         }
@@ -1238,10 +1238,12 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         return imageToRun
     }
 
-    private func configVolume(_ volume: String, from dockerCompose: DockerCompose) async throws -> [String] {
+    private func configVolume(_ volume: String, serviceName: String, from dockerCompose: DockerCompose) async throws -> [String] {
         if !volume.contains(":") && volume.hasPrefix("/") {
             let name = "\(projectName)_anonymous_\(UUID().uuidString.lowercased())"
-            _ = try await ClientVolume.create(name: name, labels: ComposeResources.labels(project: projectName))
+            var labels = ComposeResources.labels(project: projectName)
+            labels[ComposeResources.anonymousServiceKey] = serviceName
+            _ = try await ClientVolume.create(name: name, labels: labels)
             return ["-v", "\(name):\(volume)"]
         }
         let source = String(volume.split(separator: ":", maxSplits: 1).first ?? "")

@@ -57,6 +57,40 @@ struct ComposeDownTests {
         #expect(volumes.contains { $0.name == external })
     }
 
+    @Test("Down with a service keeps shared and unrelated volumes when no containers remain")
+    func selectedServiceVolumes() async throws {
+        let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: """
+            services:
+              web:
+                image: alpine
+                volumes: ["cache:/cache", "shared:/shared"]
+              db:
+                image: alpine
+                volumes: ["data:/data", "shared:/shared"]
+            volumes:
+              data: {}
+              shared: {}
+              cache: {}
+              unused: {}
+            """)
+        var created = Set<String>()
+        defer {
+            for name in created {
+                try? await ClientVolume.delete(name: name)
+            }
+            try? FileManager.default.removeItem(at: project.base)
+        }
+        for key in ["cache", "shared", "data", "unused"] {
+            let name = "\(project.name)_\(key)"
+            _ = try await ClientVolume.create(name: name, labels: ComposeResources.labels(project: project.name))
+            created.insert(name)
+        }
+        let down = try ComposeDown.parse(["--cwd", project.base.path, "-v", "web"])
+        try await down.run()
+        let remaining = Set(try await ClientVolume.list().map(\.name)).intersection(created)
+        #expect(remaining == created.subtracting(["\(project.name)_cache"]))
+    }
+
     @Test("Reverse teardown preserves resources attached to an inactive service")
     func orderAndSurvivingResources() async throws {
         let marker = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
