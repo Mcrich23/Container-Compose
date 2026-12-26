@@ -30,7 +30,7 @@ import Foundation
 ///
 /// Runs `down` with `arguments`, then deletes, in order:
 ///
-/// 1. The project's containers, which `down` only stops. They're found by the
+/// 1. Any containers left after `down`. They're found by the
 ///    compose project label or by the names `up` gives each service,
 ///    including `container_name`.
 /// 2. The project's named volumes, using the names `up` creates them under.

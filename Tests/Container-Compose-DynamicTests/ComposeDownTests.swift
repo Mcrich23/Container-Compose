@@ -25,6 +25,49 @@ import Testing
 @Suite("Compose Down Tests", .containerDependent, .serialized)
 struct ComposeDownTests {
 
+    @Test("Down stops dependents first and leaves inactive services running")
+    func orderAndSurvivingResources() async throws {
+        let marker = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: marker) }
+        let yaml = """
+            services:
+              base:
+                image: alpine:latest
+                command: [sh, -c, "trap 'echo base >> /marker/order; exit 0' TERM; touch /marker/base; while true; do sleep 1; done"]
+                volumes: ["\(marker.path):/marker"]
+              dependent:
+                image: alpine:latest
+                depends_on: [base]
+                command: [sh, -c, "trap 'echo dependent >> /marker/order; exit 0' TERM; touch /marker/dependent; while true; do sleep 1; done"]
+                volumes: ["\(marker.path):/marker"]
+              survivor:
+                image: alpine:latest
+                profiles: [keep]
+                command: [sleep, '300']
+            """
+        let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer {
+            await removeComposeProject(arguments: ["--cwd", project.base.path, "--profile", "keep"], directory: project.base)
+        }
+        var up = try ComposeUp.parse(["--cwd", project.base.path, "--profile", "keep", "-d"])
+        try await up.run()
+        let deadline = Date().addingTimeInterval(30)
+        while (!FileManager.default.fileExists(atPath: marker.appending(path: "base").path)
+               || !FileManager.default.fileExists(atPath: marker.appending(path: "dependent").path)), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(100))
+        }
+        let down = try ComposeDown.parse(["--cwd", project.base.path])
+        try await down.run()
+        let order = try String(contentsOf: marker.appending(path: "order"), encoding: .utf8)
+        #expect(order.split(separator: "\n") == ["dependent", "base"])
+        let survivors = try await ContainerClient().list().filter {
+            $0.configuration.labels["com.docker.compose.project"] == project.name
+        }
+        #expect(survivors.count == 1)
+        #expect(survivors.first?.configuration.labels["com.docker.compose.service"] == "survivor")
+    }
+
     @Test("What goes up must come down - two containers")
     func testUpAndDownComplex() async throws {
         // Suites run in parallel, and the WordPress test in `ComposeUpTests`
@@ -61,10 +104,8 @@ struct ComposeDownTests {
             })
 
         #expect(
-            containers.count == 2,
-            "Expected 2 containers for \(project.name), found \(containers.count)")
-
-        #expect(containers.filter({ $0.status == .stopped}).count == 2, "Expected 2 stopped containers for \(project.name), found \(containers.filter({ $0.status == .stopped }).count)")
+            containers.isEmpty,
+            "Expected removed containers for \(project.name), found \(containers.count)")
     }
 
     @Test("stop_grace_period controls the graceful stop deadline")
@@ -152,12 +193,8 @@ struct ComposeDownTests {
             })
 
         #expect(
-            containers.count == 1,
-            "Expected 1 container with the name \(containerName), found \(containers.count)")
-        #expect(
-            containers.filter({ $0.status == .stopped }).count == 1,
-            "Expected container \(containerName) to be stopped, found status: \(containers.map(\.status))"
-        )
+            containers.isEmpty,
+            "Expected container \(containerName) to be removed")
     }
 
     enum Errors: Error {
