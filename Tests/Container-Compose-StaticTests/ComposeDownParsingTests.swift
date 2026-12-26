@@ -3,8 +3,7 @@ import Testing
 
 struct ComposeDownParsingTests {
     @Test func cleanupOptions() throws {
-        let command = try ComposeDown.parse(["--remove-orphans", "--timeout", "3"])
-        #expect(command.removeOrphans)
+        let command = try ComposeDown.parse(["--timeout", "3"])
         #expect(command.timeout == 3)
     }
 

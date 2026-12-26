@@ -41,9 +41,6 @@ public struct ComposeDown: AsyncParsableCommand {
     @OptionGroup
     var projectOptions: ComposeProjectOptions
 
-    @Flag(help: "Remove containers labeled for this project whose services are absent from the Compose file")
-    var removeOrphans = false
-
     @Option(name: .long, help: "Shutdown timeout in seconds")
     var timeout: Int32?
 
@@ -104,19 +101,6 @@ public struct ComposeDown: AsyncParsableCommand {
             if !matches.isEmpty {
                 try? fileManager.removeItem(atPath: ComposeUp.extraHostsFilePath(
                     projectName: project.projectName, serviceName: target.serviceName))
-            }
-        }
-        if removeOrphans {
-            for container in snapshots {
-                let labels = container.configuration.labels
-                guard labels["com.docker.compose.project"] == project.projectName,
-                      let service = labels["com.docker.compose.service"],
-                      project.compose.services[service] == nil else { continue }
-                let id = container.configuration.id
-                if container.status == .running {
-                    try await client.stop(id: id, opts: ComposeStopOptions.resolve(timeoutInSeconds: timeout ?? 10))
-                }
-                try await client.delete(id: id)
             }
         }
     }
