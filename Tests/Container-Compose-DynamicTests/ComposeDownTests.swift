@@ -57,7 +57,7 @@ struct ComposeDownTests {
                || !FileManager.default.fileExists(atPath: marker.appending(path: "dependent").path)), Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
-        let down = try ComposeDown.parse(["--cwd", project.base.path, "--remove-orphans"])
+        let down = try ComposeDown.parse(["--cwd", project.base.path])
         try await down.run()
         let order = try String(contentsOf: marker.appending(path: "order"), encoding: .utf8)
         #expect(order.split(separator: "\n") == ["dependent", "base"])
