@@ -92,7 +92,7 @@ public struct ComposeDown: AsyncParsableCommand {
                 let id = container.configuration.id
                 if container.status == .running {
                     print("Stopping container: \(id)")
-                    try await client.stop(id: id, opts: ComposeStopOptions.resolve(timeoutInSeconds: timeout ?? target.service.stopTimeoutInSeconds))
+                    try await client.stop(id: id, opts: .init(timeoutInSeconds: timeout ?? target.service.stopTimeoutInSeconds, signal: target.service.stop_signal))
                 }
                 // A failed stop must leave both the container and its bind source intact.
                 try await client.delete(id: id)
