@@ -52,7 +52,6 @@ struct ForegroundSignalTests {
               first:
                 condition: service_healthy
         """)
-        defer { await removeComposeProject(at: project.base) }
         let client = ContainerClient()
         let process = Process()
         let log = project.base.appending(path: "output")
@@ -61,31 +60,41 @@ struct ForegroundSignalTests {
         defer {
             if process.isRunning { kill(process.processIdentifier, SIGKILL) }
             try? output.close()
+            try? FileManager.default.removeItem(at: project.base)
         }
         process.executableURL = Bundle(for: BundleToken.self).bundleURL
             .deletingLastPathComponent().appending(path: "container-compose")
         process.arguments = ["up", "--cwd", project.base.path(percentEncoded: false)]
         process.standardOutput = output
         process.standardError = output
-        try process.run()
-        try await wait {
-            let text = try String(contentsOf: log, encoding: .utf8)
-            try #require(process.isRunning, "up exited before its health check: \(text)")
-            return text.contains("Waiting for the health check for first")
-        }
-        for (index, signal) in signals.enumerated() {
-            if index > 0 {
-                try await wait { try String(contentsOf: log, encoding: .utf8).contains("Gracefully stopping") }
+        do {
+            try process.run()
+            try await wait {
+                let text = try String(contentsOf: log, encoding: .utf8)
+                try #require(process.isRunning, "up exited before its health check: \(text)")
+                return text.contains("Waiting for the health check for first")
             }
-            try #require(kill(process.processIdentifier, signal) == 0)
+            for (index, signal) in signals.enumerated() {
+                if index > 0 {
+                    try await wait { try String(contentsOf: log, encoding: .utf8).contains("Gracefully stopping") }
+                }
+                try #require(kill(process.processIdentifier, signal) == 0)
+            }
+            try await wait { !process.isRunning }
+            let logText = try String(contentsOf: log, encoding: .utf8)
+            #expect(!logText.contains("Error: Service"))
+            #expect(process.terminationReason == .exit)
+            #expect(process.terminationStatus == (signals.count == 1 ? 0 : 130))
+            let containers = try await client.list()
+            #expect(containers.first { $0.id == name }?.status == .stopped)
+            #expect(!containers.contains { $0.id == name + "-second" })
+        } catch {
+            if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+            try? await client.delete(id: name, force: true)
+            try? await client.delete(id: name + "-second", force: true)
+            throw error
         }
-        try await wait { !process.isRunning }
-        let logText = try String(contentsOf: log, encoding: .utf8)
-        #expect(!logText.contains("Error: Service"))
-        #expect(process.terminationReason == .exit)
-        #expect(process.terminationStatus == (signals.count == 1 ? 0 : 130))
-        let containers = try await client.list()
-        #expect(containers.first { $0.id == name }?.status == .stopped)
-        #expect(!containers.contains { $0.id == name + "-second" })
+        try? await client.delete(id: name, force: true)
+        try? await client.delete(id: name + "-second", force: true)
     }
 }

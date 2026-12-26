@@ -44,9 +44,6 @@ public struct ComposeDown: AsyncParsableCommand {
     @Flag(help: "Remove containers labeled for this project whose services are absent from the Compose file")
     var removeOrphans = false
 
-    @Flag(name: .shortAndLong, help: "Remove owned named and anonymous volumes unused by surviving containers")
-    var volumes = false
-
     @Option(name: .long, help: "Shutdown timeout in seconds")
     var timeout: Int32?
 
@@ -83,7 +80,6 @@ public struct ComposeDown: AsyncParsableCommand {
         }
 
         try await stop(project)
-        try await ComposeResources.cleanup(project: project, volumes: volumes, wholeProject: services.isEmpty)
     }
 
     private func stop(_ project: ComposeProject) async throws {
@@ -99,7 +95,7 @@ public struct ComposeDown: AsyncParsableCommand {
                 let id = container.configuration.id
                 if container.status == .running {
                     print("Stopping container: \(id)")
-                    try await client.stop(id: id, opts: .init(timeoutInSeconds: timeout ?? target.service.stopTimeoutInSeconds, signal: target.service.stop_signal))
+                    try await client.stop(id: id, opts: ComposeStopOptions.resolve(timeoutInSeconds: timeout ?? target.service.stopTimeoutInSeconds))
                 }
                 // A failed stop must leave both the container and its bind source intact.
                 try await client.delete(id: id)

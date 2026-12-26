@@ -15,18 +15,14 @@
 //===----------------------------------------------------------------------===//
 
 import ContainerResource
-import Containerization
 
 /// Converts Compose service shutdown configuration into Apple Container options.
 ///
-/// An omitted signal preserves the runtime or image default.
+/// `signal` remains nil so the container runtime uses the image's configured
+/// stop signal, or SIGTERM when the image does not specify one.
 enum ComposeStopOptions {
     static func resolve(for service: Service) -> ContainerStopOptions {
-        ContainerStopOptions(timeoutInSeconds: service.stopTimeoutInSeconds, signal: service.stop_signal)
-    }
-
-    static func validateSignal(_ value: String) throws -> Int32 {
-        try Signal(value).rawValue
+        resolve(timeoutInSeconds: service.stopTimeoutInSeconds)
     }
 
     static func resolve(timeoutInSeconds: Int32) -> ContainerStopOptions {
