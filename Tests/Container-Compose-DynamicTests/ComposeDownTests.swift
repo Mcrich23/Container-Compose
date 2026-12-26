@@ -120,11 +120,12 @@ struct ComposeDownTests {
               app:
                 image: alpine:latest
                 stop_grace_period: 1s
+                stop_signal: SIGUSR1
                 command:
                   - sh
                   - -c
                   - |
-                    trap 'touch /marker/term; sleep 10; touch /marker/graceful' TERM
+                    trap 'touch /marker/term; sleep 10; touch /marker/graceful' USR1
                     touch /marker/ready
                     while true; do sleep 1; done
                 volumes:
