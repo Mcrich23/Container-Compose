@@ -28,22 +28,9 @@ import Foundation
 
 /// Tears down everything a dynamic test created for a compose project.
 ///
-/// Runs `down` with `arguments`, then deletes, in order:
-///
-/// 1. Any containers left after `down`. They're found by the
-///    compose project label or by the names `up` gives each service,
-///    including `container_name`.
-/// 2. Unused named and anonymous volumes with project ownership labels.
-/// 3. The project's top-level networks.
-/// 4. `images`, then `directory` when given.
-///
-/// External volumes and networks are left alone, as is the `default` network.
-/// Every step ignores failures so a test can call this from `defer` after a
-/// failed expectation, or after `up` never created anything.
-///
-/// - Important: Network names aren't scoped to the project, so a network the
-///   compose file declares is deleted even if it existed before the test.
-///   Give test networks unique names.
+/// Runs `down` first, then retries cleanup for any remaining containers
+/// and unused project-owned networks and volumes. Each step is best effort
+/// so a failed setup can still release the resources it created.
 ///
 /// - Parameters:
 ///   - arguments: The project options the test passed to `up`, such as
@@ -55,7 +42,7 @@ func removeComposeProject(arguments: [String], images: [String] = [], directory:
     // Resolve before `down` so the names match what `up` used.
     let project = try? ComposeProjectOptions.parse(arguments).resolve()
 
-    var down = try? ComposeDown.parse(arguments)
+    let down = try? ComposeDown.parse(arguments)
     try? await down?.run()
 
     if let project {
@@ -67,13 +54,7 @@ func removeComposeProject(arguments: [String], images: [String] = [], directory:
             try? await client.delete(id: container.id, force: true)
         }
 
-        // Volumes and networks can't be deleted while a container uses them,
-        // so they go after the containers.
         try? await ComposeResources.cleanup(project: project, volumes: true)
-        let networks = NetworkClient()
-        for network in networkNames(of: project) {
-            try? await networks.delete(id: network)
-        }
     }
 
     for image in images {
@@ -102,17 +83,6 @@ private func normalizedImageReference(_ reference: String) -> String {
         return reference
     }
     return "docker.io/\(reference)"
-}
-
-/// The names `up` creates the project's top-level networks under: each
-/// network's `name`, or its key. External networks and `default` are
-/// excluded.
-private func networkNames(of project: ComposeProject) -> Set<String> {
-    Set((project.compose.networks ?? [:]).compactMap { key, network in
-        guard network?.external?.isExternal != true else { return nil }
-        let name = network?.name ?? key
-        return name == "default" ? nil : name
-    })
 }
 
 /// Tears down a project created with `DockerComposeYamlFiles.copyYamlToTemporaryLocation`,

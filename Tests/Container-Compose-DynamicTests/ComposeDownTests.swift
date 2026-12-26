@@ -16,6 +16,7 @@
 
 import ContainerAPIClient
 import ContainerCommands
+import ContainerResource
 import Foundation
 import TestHelpers
 import Testing
@@ -33,16 +34,23 @@ struct ComposeDownTests {
         let legacy = "\(project.name)_legacy"
         let external = "\(project.name)_external"
         try "services: {}\nvolumes:\n  owned:\n    name: \(owned)\n  legacy:\n    name: \(legacy)\n  external:\n    name: \(external)\n    external: true\n".write(to: project.url, atomically: true, encoding: .utf8)
+        let networkClient = NetworkClient()
         defer {
+            try? await networkClient.delete(id: owned)
             try? await ClientVolume.delete(name: owned)
             try? await ClientVolume.delete(name: legacy)
             try? await ClientVolume.delete(name: external)
         }
+        _ = try await networkClient.create(configuration: NetworkConfiguration(
+            name: owned, mode: .nat,
+            labels: ResourceLabels(ComposeResources.labels(project: project.name)),
+            plugin: "container-network-vmnet"))
         _ = try await ClientVolume.create(name: owned, labels: ComposeResources.labels(project: project.name))
         _ = try await ClientVolume.create(name: legacy)
         _ = try await ClientVolume.create(name: external, labels: ComposeResources.labels(project: project.name))
         let down = try ComposeDown.parse(["--cwd", project.base.path, "--volumes"])
         try await down.run()
+        #expect(try await networkClient.list().allSatisfy { $0.id != owned })
         let volumes = try await ClientVolume.list()
         #expect(!volumes.contains { $0.name == owned })
         #expect(volumes.contains { $0.name == legacy })
@@ -131,6 +139,8 @@ struct ComposeDownTests {
             ComposeResources.owns($0.labels, project: project.name)
         }
         #expect(remainingVolumes.map(\.name) == ["\(project.name)_data"])
+        let network = ComposeResources.networkName("default", config: nil, project: project.name)
+        #expect(try await NetworkClient().list().contains { $0.id == network })
     }
 
     @Test("What goes up must come down - two containers")

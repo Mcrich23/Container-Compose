@@ -9,6 +9,14 @@ struct ComposeResourceTests {
         #expect(!ComposeResources.owns(ComposeResources.labels(project: "other"), project: "app"))
     }
 
+    @Test func networkNamesMatchCreationAndAttachment() throws {
+        #expect(ComposeResources.networkName("default", config: nil, project: "app") == "app_default")
+        let external = try YAMLDecoder().decode(Network.self, from: "external: true")
+        #expect(ComposeResources.networkName("shared", config: external, project: "app") == "shared")
+        let explicit = try YAMLDecoder().decode(Network.self, from: "name: custom")
+        #expect(ComposeResources.networkName("net", config: explicit, project: "app") == "custom")
+    }
+
     @Test func signalsDecodeAndValidate() throws {
         for value in ["SIGUSR1", "USR1", "10"] {
             let service = try YAMLDecoder().decode(Service.self, from: "image: alpine\nstop_signal: '\(value)'")
