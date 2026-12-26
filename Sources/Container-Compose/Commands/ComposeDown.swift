@@ -33,15 +33,18 @@ public struct ComposeDown: AsyncParsableCommand {
 
     public static let configuration: CommandConfiguration = .init(
         commandName: "down",
-        abstract: "Stop and remove containers with compose"
+        abstract: "Stop and remove Compose containers"
     )
 
     @Argument(help: "Specify the services to stop")
     var services: [String] = []
 
+    @OptionGroup
+    var projectOptions: ComposeProjectOptions
+
     @Flag(
         name: [.customShort("v"), .customLong("volumes")],
-        help: "Remove named volumes declared in the Compose file")
+        help: "Remove unused named and anonymous volumes owned by the project")
     var volumes: Bool = false
 
     @Flag(
@@ -49,8 +52,14 @@ public struct ComposeDown: AsyncParsableCommand {
         help: "Remove containers for services not defined in the Compose file")
     var removeOrphans: Bool = false
 
-    @OptionGroup
-    var projectOptions: ComposeProjectOptions
+    @Option(name: .long, help: "Shutdown timeout in seconds")
+    var timeout: Int32?
+
+    public func validate() throws {
+        if let timeout, timeout < 0 {
+            throw ValidationError("Timeout must be nonnegative")
+        }
+    }
 
     private var fileManager: FileManager { FileManager.default }
 
@@ -59,9 +68,7 @@ public struct ComposeDown: AsyncParsableCommand {
 
         if project.compose.name != nil {
             print("Info: Docker Compose project name parsed as: \(project.projectName)")
-            print(
-                "Note: The 'name' field currently only affects container naming (e.g., '\(project.projectName)-serviceName'). Full project-level isolation for other resources (networks, implicit volumes) is not implemented by this tool."
-            )
+
         } else {
             print("Info: No 'name' field found in docker-compose.yml. Using directory name as project name: \(project.projectName)")
         }
@@ -80,82 +87,45 @@ public struct ComposeDown: AsyncParsableCommand {
             }
         }
 
-        try await tearDown(project)
+        try await stop(project)
+        try await ComposeResources.cleanup(project: project, volumes: volumes, wholeProject: services.isEmpty)
     }
 
-    private func tearDown(_ project: ComposeProject) async throws {
+    private func stop(_ project: ComposeProject) async throws {
         let client = ContainerClient()
-        var handledIDs = Set<String>()
-
-        for target in project.services {
-            let matches = await matchingContainers(
-                for: target,
-                projectName: project.projectName,
-                client: client
-            )
-            if matches.isEmpty {
-                print("Warning: No container found for service '\(target.serviceName)' (tried: \(target.candidateContainerNames.joined(separator: ", "))).")
+        let snapshots = try await client.list()
+        for target in project.services.reversed() {
+            let matches = snapshots.filter {
+                target.matches(containerID: $0.configuration.id,
+                               labels: $0.configuration.labels,
+                               projectName: project.projectName)
             }
-
             for container in matches {
-                guard handledIDs.insert(container.id).inserted else { continue }
-                await stopAndDelete(
-                    client: client,
-                    id: container.id,
-                    stopOptions: ComposeStopOptions.resolve(for: target.service)
-                )
+                let id = container.configuration.id
+                if container.status == .running {
+                    print("Stopping container: \(id)")
+                    try await client.stop(id: id, opts: .init(timeoutInSeconds: timeout ?? target.service.stopTimeoutInSeconds, signal: target.service.stop_signal))
+                }
+                // A failed stop must leave both the container and its bind source intact.
+                try await client.delete(id: id)
+                print("Removed container: \(id)")
             }
-
-            // Best-effort: the extra_hosts bind-mount source (if any) is only safe
-            // to remove once the container that had it mounted is stopped.
-            try? fileManager.removeItem(atPath: ComposeUp.extraHostsFilePath(projectName: project.projectName, serviceName: target.serviceName))
+            if !matches.isEmpty {
+                try? fileManager.removeItem(atPath: ComposeUp.extraHostsFilePath(
+                    projectName: project.projectName, serviceName: target.serviceName))
+            }
         }
-
         if removeOrphans {
             if services.isEmpty {
-                await removeOrphanContainers(
+                try await removeOrphanContainers(
                     project: project,
                     client: client,
-                    handledIDs: &handledIDs
+                    snapshots: snapshots
                 )
             } else {
                 print("Note: --remove-orphans is ignored when services are named. Run 'down --remove-orphans' without service names to remove orphan containers.")
             }
         }
-
-        if volumes {
-            await removeNamedVolumes(project: project)
-        }
-    }
-
-    /// Finds every container that belongs to `target`: labeled matches from a
-    /// project-wide list, plus unlabeled leftovers under any candidate name.
-    private func matchingContainers(
-        for target: ComposeProject.ServiceTarget,
-        projectName: String,
-        client: ContainerClient
-    ) async -> [ContainerSnapshot] {
-        var found: [String: ContainerSnapshot] = [:]
-        let snapshots = (try? await client.list()) ?? []
-        for snapshot in snapshots where target.matches(
-            containerID: snapshot.id,
-            labels: snapshot.configuration.labels,
-            projectName: projectName
-        ) {
-            found[snapshot.id] = snapshot
-        }
-
-        for name in target.candidateContainerNames where found[name] == nil {
-            guard let container = try? await client.get(id: name) else { continue }
-            guard ComposeProject.ownsContainer(labels: container.configuration.labels, projectName: projectName) else {
-                let owner = container.configuration.labels["com.docker.compose.project"] ?? "?"
-                print("Warning: not stopping container '\(name)' — its labels identify it as project '\(owner)'.")
-                continue
-            }
-            found[container.id] = container
-        }
-
-        return Array(found.values)
     }
 
     /// Removes project-labeled containers whose service is no longer defined
@@ -164,21 +134,22 @@ public struct ComposeDown: AsyncParsableCommand {
     private func removeOrphanContainers(
         project: ComposeProject,
         client: ContainerClient,
-        handledIDs: inout Set<String>
-    ) async {
+        snapshots: [ContainerSnapshot]
+    ) async throws {
         let definedServices = Set(project.compose.services.keys)
-        let snapshots = (try? await client.list()) ?? []
-        let defaultStop = ComposeStopOptions.resolve(timeoutInSeconds: StopGracePeriod.defaultTimeoutInSeconds)
+        let defaultStop = ComposeStopOptions.resolve(timeoutInSeconds: timeout ?? StopGracePeriod.defaultTimeoutInSeconds)
 
         for snapshot in snapshots {
             let labels = snapshot.configuration.labels
             guard labels["com.docker.compose.project"] == project.projectName else { continue }
             guard let serviceName = labels["com.docker.compose.service"] else { continue }
             guard !definedServices.contains(serviceName) else { continue }
-            guard handledIDs.insert(snapshot.id).inserted else { continue }
 
             print("Removing orphan container: \(snapshot.id)")
-            await stopAndDelete(client: client, id: snapshot.id, stopOptions: defaultStop)
+            if snapshot.status == .running {
+                try await client.stop(id: snapshot.id, opts: defaultStop)
+            }
+            try await client.delete(id: snapshot.id)
         }
     }
 
@@ -212,59 +183,5 @@ public struct ComposeDown: AsyncParsableCommand {
         let candidates = composeNamedVolumeNames(sources: selectedSources, compose: compose, projectName: projectName)
         let usedElsewhere = composeNamedVolumeNames(sources: otherSources, compose: compose, projectName: projectName)
         return (candidates.subtracting(usedElsewhere), candidates.intersection(usedElsewhere))
-    }
-
-    private func removeNamedVolumes(project: ComposeProject) async {
-        let (remove, kept) = Self.volumesToRemove(
-            compose: project.compose,
-            projectName: project.projectName,
-            selectedServices: Set(project.services.map(\.serviceName)),
-            includeUnreferenced: services.isEmpty
-        )
-
-        if !kept.isEmpty {
-            print("Note: not removing volume(s) '\(kept.sorted().joined(separator: "', '"))' — still used by services that weren't taken down.")
-        }
-
-        for name in remove.sorted() {
-            guard (try? await ClientVolume.inspect(name)) != nil else {
-                print("Warning: Volume '\(name)' not found")
-                continue
-            }
-            print("Removing volume: \(name)")
-            do {
-                try await ClientVolume.delete(name: name)
-                print("Successfully removed volume: \(name)")
-            } catch {
-                print("Error Removing Volume: \(error)")
-            }
-        }
-    }
-
-    private func stopAndDelete(
-        client: ContainerClient,
-        id: String,
-        stopOptions: ContainerStopOptions
-    ) async {
-        print("Stopping container: \(id)")
-        do {
-            try await client.stop(id: id, opts: stopOptions)
-            print("Successfully stopped container: \(id)")
-        } catch {
-            print("Error Stopping Container: \(error)")
-        }
-
-        print("Removing container: \(id)")
-        do {
-            try await client.delete(id: id)
-            print("Successfully removed container: \(id)")
-        } catch {
-            do {
-                try await client.delete(id: id, force: true)
-                print("Successfully removed container: \(id)")
-            } catch {
-                print("Error Removing Container: \(error)")
-            }
-        }
     }
 }

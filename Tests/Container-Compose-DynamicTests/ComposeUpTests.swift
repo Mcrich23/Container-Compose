@@ -372,8 +372,7 @@ struct ComposeUpTests {
                 $0.configuration.id.contains(project.name)
             })
         
-        #expect(containers.count == 1)
-        #expect(containers.filter({ $0.status == .stopped }).count == 1)
+        #expect(containers.isEmpty)
     }
     
     // A locally-built image whose reference contains a `/` (e.g. `myorg/foo:local`)

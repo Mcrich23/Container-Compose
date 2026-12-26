@@ -65,6 +65,31 @@ struct ComposeBuildTests {
         #expect(try await imageExists(named: image))
     }
 
+    @Test("build arguments reach the native builder")
+    func buildArgumentsReachBuilder() async throws {
+        let image = "compose-args-\(UUID().uuidString.lowercased()):latest"
+        let yaml = """
+        services:
+          app:
+            image: \(image)
+            build:
+              args: [VALUE=file, EMPTY=, DEFAULT, LITERAL=$$cash]
+        """
+        let dockerfile = """
+        FROM alpine:3.20
+        ARG VALUE
+        ARG EMPTY=nonempty
+        ARG DEFAULT=default
+        ARG LITERAL
+        RUN test "$VALUE" = 'cli=a=b$cash' && test -z "$EMPTY" && test "$DEFAULT" = default && test "$LITERAL" = '$cash'
+        """
+        let project = try writeBuildProject(yaml: yaml, dockerfile: dockerfile)
+        defer { await removeComposeProject(at: project.base, images: [image]) }
+        var build = try ComposeBuild.parse(["--cwd", project.base.path(percentEncoded: false), "--build-arg", "VALUE=first", "--build-arg", "VALUE=cli=a=b$cash"])
+        try await build.run()
+        #expect(try await imageExists(named: image))
+    }
+
     @Test("Build produces an image in the local store")
     func buildProducesImageInLocalStore() async throws {
         let yaml = """

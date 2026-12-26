@@ -30,10 +30,10 @@ import Foundation
 ///
 /// Runs `down` with `arguments`, then deletes, in order:
 ///
-/// 1. Any leftover project containers `down` did not remove. They're found by
-///    the compose project label or by the names `up` gives each service,
+/// 1. Any containers left after `down`. They're found by the
+///    compose project label or by the names `up` gives each service,
 ///    including `container_name`.
-/// 2. The project's named volumes, using the names `up` creates them under.
+/// 2. Unused named and anonymous volumes with project ownership labels.
 /// 3. The project's top-level networks.
 /// 4. `images`, then `directory` when given.
 ///
@@ -61,20 +61,15 @@ func removeComposeProject(arguments: [String], images: [String] = [], directory:
     if let project {
         let client = ContainerClient()
         let containers = (try? await client.list()) ?? []
-        for container in containers where
-            container.configuration.labels["com.docker.compose.project"] == project.projectName
-            || project.services.contains(where: {
-                $0.matches(containerID: container.id, labels: container.configuration.labels, projectName: project.projectName)
-            })
-        {
+        for container in containers where project.services.contains(where: {
+            $0.matches(containerID: container.id, labels: container.configuration.labels, projectName: project.projectName)
+        }) {
             try? await client.delete(id: container.id, force: true)
         }
 
         // Volumes and networks can't be deleted while a container uses them,
         // so they go after the containers.
-        for volume in composeProjectNamedVolumeNames(compose: project.compose, projectName: project.projectName) {
-            try? await ClientVolume.delete(name: volume)
-        }
+        try? await ComposeResources.cleanup(project: project, volumes: true)
         let networks = NetworkClient()
         for network in networkNames(of: project) {
             try? await networks.delete(id: network)

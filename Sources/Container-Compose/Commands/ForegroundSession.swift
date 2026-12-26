@@ -16,13 +16,14 @@
 
 import ArgumentParser
 import ContainerAPIClient
+import ContainerResource
 import Foundation
 
 /// Owns the signal handlers and attached processes for one foreground `up`.
 actor ForegroundSession {
     struct Target: Sendable {
         let name: String
-        let timeout: Int32
+        let options: ContainerStopOptions
     }
 
     @TaskLocal static var current: ForegroundSession?
@@ -183,7 +184,7 @@ actor ForegroundSession {
                 if force {
                     try await client.kill(id: container.id, signal: "SIGKILL")
                 } else {
-                    try await client.stop(id: container.id, opts: ComposeStopOptions.resolve(timeoutInSeconds: target.timeout))
+                    try await client.stop(id: container.id, opts: target.options)
                 }
             } catch {
                 print("Error stopping container \(target.name): \(error)")
