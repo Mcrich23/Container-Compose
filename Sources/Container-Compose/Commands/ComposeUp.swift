@@ -1078,7 +1078,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
             }, for: detachedContainerName)
         } else {
             try Task.checkCancellation()
-            let target = ForegroundSession.Target(name: containerName, timeout: service.stopTimeoutInSeconds)
+            let target = ForegroundSession.Target(name: containerName, options: ComposeStopOptions.resolve(for: service))
             let runHandle = ForegroundRunHandle()
             foregroundRunHandle = runHandle
             Task { [self, selectedColor, activity, runHandle] in
