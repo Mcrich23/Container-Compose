@@ -24,6 +24,7 @@
 import ArgumentParser
 import ContainerCommands
 import ContainerAPIClient
+import ContainerResource
 import Foundation
 import Yams
 
@@ -41,11 +42,15 @@ public struct ComposeDown: AsyncParsableCommand {
     @OptionGroup
     var projectOptions: ComposeProjectOptions
 
-    @Flag(help: "Remove containers labeled for this project whose services are absent from the Compose file")
-    var removeOrphans = false
+    @Flag(
+        name: [.customShort("v"), .customLong("volumes")],
+        help: "Remove unused named and anonymous volumes owned by the project")
+    var volumes: Bool = false
 
-    @Flag(name: .shortAndLong, help: "Remove owned named and anonymous volumes unused by surviving containers")
-    var volumes = false
+    @Flag(
+        name: .customLong("remove-orphans"),
+        help: "Remove containers for services not defined in the Compose file")
+    var removeOrphans: Bool = false
 
     @Option(name: .long, help: "Shutdown timeout in seconds")
     var timeout: Int32?
@@ -111,17 +116,72 @@ public struct ComposeDown: AsyncParsableCommand {
             }
         }
         if removeOrphans {
-            for container in snapshots {
-                let labels = container.configuration.labels
-                guard labels["com.docker.compose.project"] == project.projectName,
-                      let service = labels["com.docker.compose.service"],
-                      project.compose.services[service] == nil else { continue }
-                let id = container.configuration.id
-                if container.status == .running {
-                    try await client.stop(id: id, opts: ComposeStopOptions.resolve(timeoutInSeconds: timeout ?? 10))
-                }
-                try await client.delete(id: id)
+            if services.isEmpty {
+                try await removeOrphanContainers(
+                    project: project,
+                    client: client,
+                    snapshots: snapshots
+                )
+            } else {
+                print("Note: --remove-orphans is ignored when services are named. Run 'down --remove-orphans' without service names to remove orphan containers.")
             }
         }
+    }
+
+    /// Removes project-labeled containers whose service is no longer defined
+    /// in the Compose file. Unlabeled containers are left alone: without a
+    /// service label they cannot be identified as orphans.
+    private func removeOrphanContainers(
+        project: ComposeProject,
+        client: ContainerClient,
+        snapshots: [ContainerSnapshot]
+    ) async throws {
+        let definedServices = Set(project.compose.services.keys)
+        let defaultStop = ComposeStopOptions.resolve(timeoutInSeconds: timeout ?? StopGracePeriod.defaultTimeoutInSeconds)
+
+        for snapshot in snapshots {
+            let labels = snapshot.configuration.labels
+            guard labels["com.docker.compose.project"] == project.projectName else { continue }
+            guard let serviceName = labels["com.docker.compose.service"] else { continue }
+            guard !definedServices.contains(serviceName) else { continue }
+
+            print("Removing orphan container: \(snapshot.id)")
+            if snapshot.status == .running {
+                try await client.stop(id: snapshot.id, opts: defaultStop)
+            }
+            try await client.delete(id: snapshot.id)
+        }
+    }
+
+    /// Splits the named volumes `down --volumes` may remove into those to
+    /// delete and those to keep because a service outside `selectedServices`
+    /// still references them.
+    ///
+    /// - Parameter includeUnreferenced: Also remove top-level volumes no
+    ///   service references. Pass `true` only for a whole-project `down`.
+    static func volumesToRemove(
+        compose: DockerCompose,
+        projectName: String,
+        selectedServices: Set<String>,
+        includeUnreferenced: Bool
+    ) -> (remove: Set<String>, kept: Set<String>) {
+        var selectedSources = Set<String>()
+        var otherSources = Set<String>()
+        for (serviceName, service) in compose.services {
+            guard let service else { continue }
+            let sources = composeNamedVolumeSources(of: service)
+            if selectedServices.contains(serviceName) {
+                selectedSources.formUnion(sources)
+            } else {
+                otherSources.formUnion(sources)
+            }
+        }
+        if includeUnreferenced {
+            selectedSources.formUnion((compose.volumes ?? [:]).keys)
+        }
+
+        let candidates = composeNamedVolumeNames(sources: selectedSources, compose: compose, projectName: projectName)
+        let usedElsewhere = composeNamedVolumeNames(sources: otherSources, compose: compose, projectName: projectName)
+        return (candidates.subtracting(usedElsewhere), candidates.intersection(usedElsewhere))
     }
 }

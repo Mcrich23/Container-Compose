@@ -31,27 +31,16 @@ enum ComposeResources {
     /// Compare resolved names so two keys pointing to the same volume stay together.
     struct VolumeSelection {
         private let selectedServices: Set<String>
-        private let wholeProject: Bool
-        private var selected = Set<String>()
-        private var protected = Set<String>()
+        private let selected: Set<String>
+        private let protected: Set<String>
 
         init(compose: DockerCompose, projectName: String, selectedServices: Set<String>, wholeProject: Bool) {
             self.selectedServices = selectedServices
-            self.wholeProject = wholeProject
-            for (serviceName, service) in compose.services {
-                for mount in service?.volumes ?? [] {
-                    guard let separator = mount.firstIndex(of: ":") else { continue }
-                    let source = String(mount[..<separator])
-                    guard !source.isEmpty, !source.contains("/"), !source.hasPrefix(".") else { continue }
-                    let name = composeNamedVolumeName(
-                        source: source, projectName: projectName, volumeDefinition: compose.volumes?[source] ?? nil)
-                    if selectedServices.contains(serviceName) {
-                        selected.insert(name)
-                    } else {
-                        protected.insert(name)
-                    }
-                }
-            }
+            let names = ComposeDown.volumesToRemove(
+                compose: compose, projectName: projectName, selectedServices: selectedServices,
+                includeUnreferenced: wholeProject)
+            selected = names.remove
+            protected = names.kept
         }
 
         func includes(_ name: String, anonymousService: String?) -> Bool {
@@ -59,7 +48,7 @@ enum ComposeResources {
             if let anonymousService {
                 return selectedServices.contains(anonymousService)
             }
-            return wholeProject || selected.contains(name)
+            return selected.contains(name)
         }
     }
 
@@ -94,9 +83,7 @@ enum ComposeResources {
             guard config?.external?.isExternal == true else { return nil }
             return composeNamedVolumeName(source: key, projectName: project.projectName, volumeDefinition: config)
         })
-        let configuredVolumes = Set((project.compose.volumes ?? [:]).map { key, config in
-            composeNamedVolumeName(source: key, projectName: project.projectName, volumeDefinition: config)
-        })
+        let configuredVolumes = composeProjectNamedVolumeNames(compose: project.compose, projectName: project.projectName)
         let selection = VolumeSelection(
             compose: project.compose, projectName: project.projectName,
             selectedServices: Set(project.services.map(\.serviceName)), wholeProject: wholeProject)

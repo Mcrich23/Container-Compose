@@ -33,7 +33,7 @@ struct ComposeDownTests {
         let owned = "\(project.name)_owned".lowercased()
         let legacy = "\(project.name)_legacy"
         let external = "\(project.name)_external"
-        try "services: {}\nvolumes:\n  external:\n    name: \(external)\n    external: true\n".write(to: project.url, atomically: true, encoding: .utf8)
+        try "services: {}\nvolumes:\n  owned:\n    name: \(owned)\n  legacy:\n    name: \(legacy)\n  external:\n    name: \(external)\n    external: true\n".write(to: project.url, atomically: true, encoding: .utf8)
         let networkClient = NetworkClient()
         defer {
             try? await networkClient.delete(id: owned)
@@ -271,6 +271,118 @@ struct ComposeDownTests {
         #expect(
             containers.isEmpty,
             "Expected container \(containerName) to be removed")
+    }
+
+    @Test("down --volumes removes named volumes and leaves external volumes")
+    func testDownVolumesRemovesNamedVolumes() async throws {
+        let externalVolume = "compose-down-ext-\(UUID().uuidString.lowercased())"
+        _ = try await ClientVolume.create(name: externalVolume)
+        defer { try? await ClientVolume.delete(name: externalVolume) }
+
+        let yaml = """
+            services:
+              app:
+                image: alpine:latest
+                command: ["sleep", "3600"]
+                volumes:
+                  - data:/data
+                  - ext:/ext
+            volumes:
+              data:
+              ext:
+                external: true
+                name: \(externalVolume)
+            """
+        let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
+
+        var composeUp = try ComposeUp.parse([
+            "-d", "--cwd", project.base.path(percentEncoded: false),
+        ])
+        try await composeUp.run()
+
+        let namedVolume = "\(project.name)_data"
+        #expect((try? await ClientVolume.inspect(namedVolume)) != nil)
+        #expect((try? await ClientVolume.inspect(externalVolume)) != nil)
+
+        let composeDownKeepVolumes = try ComposeDown.parse(["--cwd", project.base.path(percentEncoded: false)])
+        try await composeDownKeepVolumes.run()
+
+        #expect(
+            (try? await ClientVolume.inspect(namedVolume)) != nil,
+            "Expected named volume \(namedVolume) to remain after down without --volumes")
+
+        var composeUpAgain = try ComposeUp.parse([
+            "-d", "--cwd", project.base.path(percentEncoded: false),
+        ])
+        try await composeUpAgain.run()
+
+        let composeDownVolumes = try ComposeDown.parse([
+            "--cwd", project.base.path(percentEncoded: false), "--volumes",
+        ])
+        try await composeDownVolumes.run()
+
+        #expect(
+            (try? await ClientVolume.inspect(namedVolume)) == nil,
+            "Expected named volume \(namedVolume) to be removed by down --volumes")
+        #expect(
+            (try? await ClientVolume.inspect(externalVolume)) != nil,
+            "Expected external volume \(externalVolume) to remain after down --volumes")
+    }
+
+    @Test("down --remove-orphans removes containers for services no longer in the Compose file")
+    func testDownRemoveOrphans() async throws {
+        let yaml = """
+            services:
+              app:
+                image: alpine:latest
+                command: ["sleep", "3600"]
+              leftover:
+                image: alpine:latest
+                command: ["sleep", "3600"]
+            """
+        let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
+
+        var composeUp = try ComposeUp.parse([
+            "-d", "--cwd", project.base.path(percentEncoded: false),
+        ])
+        try await composeUp.run()
+
+        let reducedYaml = """
+            services:
+              app:
+                image: alpine:latest
+                command: ["sleep", "3600"]
+            """
+        try reducedYaml.write(to: project.url, atomically: true, encoding: .utf8)
+
+        let composeDownKeepOrphans = try ComposeDown.parse(["--cwd", project.base.path(percentEncoded: false)])
+        try await composeDownKeepOrphans.run()
+
+        var containers = try await ContainerClient().list()
+            .filter({ $0.configuration.id.contains(project.name) })
+        #expect(
+            containers.contains(where: { $0.configuration.labels["com.docker.compose.service"] == "leftover" }),
+            "Expected leftover orphan to remain after down without --remove-orphans")
+
+        let targeted = try ComposeDown.parse(["--cwd", project.base.path(percentEncoded: false), "--remove-orphans", "app"])
+        try await targeted.run()
+        #expect(try await ContainerClient().list().contains {
+            $0.configuration.labels["com.docker.compose.project"] == project.name
+                && $0.configuration.labels["com.docker.compose.service"] == "leftover"
+        })
+
+        let composeDownOrphans = try ComposeDown.parse([
+            "--cwd", project.base.path(percentEncoded: false), "--remove-orphans",
+        ])
+        try await composeDownOrphans.run()
+
+        containers = try await ContainerClient().list()
+            .filter({ $0.configuration.id.contains(project.name) })
+        #expect(
+            containers.isEmpty,
+            "Expected orphan containers to be removed by down --remove-orphans, found \(containers.map(\.id))")
     }
 
     enum Errors: Error {
