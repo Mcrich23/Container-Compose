@@ -33,7 +33,7 @@ import Foundation
 /// 1. Any containers left after `down`. They're found by the
 ///    compose project label or by the names `up` gives each service,
 ///    including `container_name`.
-/// 2. The project's named volumes, using the names `up` creates them under.
+/// 2. Unused named and anonymous volumes with project ownership labels.
 /// 3. The project's top-level networks.
 /// 4. `images`, then `directory` when given.
 ///
@@ -69,9 +69,7 @@ func removeComposeProject(arguments: [String], images: [String] = [], directory:
 
         // Volumes and networks can't be deleted while a container uses them,
         // so they go after the containers.
-        for volume in namedVolumes(of: project) {
-            try? await ClientVolume.delete(name: volume)
-        }
+        try? await ComposeResources.cleanup(project: project, volumes: true)
         let networks = NetworkClient()
         for network in networkNames(of: project) {
             try? await networks.delete(id: network)
@@ -104,28 +102,6 @@ private func normalizedImageReference(_ reference: String) -> String {
         return reference
     }
     return "docker.io/\(reference)"
-}
-
-/// The names `up` creates the project's named volumes under: every
-/// non-external top-level volume, plus named sources in service `volumes`
-/// entries. Bind mounts are skipped.
-private func namedVolumes(of project: ComposeProject) -> Set<String> {
-    let definitions = project.compose.volumes ?? [:]
-    var sources = Set(definitions.keys)
-    for service in project.compose.services.values.compactMap({ $0 }) {
-        for entry in service.volumes ?? [] {
-            guard let source = entry.split(separator: ":", maxSplits: 1).first.map(String.init) else { continue }
-            // Matches how `up` tells bind mounts from named volumes.
-            if !source.contains("/"), !source.hasPrefix(".") {
-                sources.insert(source)
-            }
-        }
-    }
-    return Set(sources.compactMap { source in
-        let definition = definitions[source] ?? nil
-        guard definition?.external?.isExternal != true else { return nil }
-        return composeNamedVolumeName(source: source, projectName: project.projectName, volumeDefinition: definition)
-    })
 }
 
 /// The names `up` creates the project's top-level networks under: each

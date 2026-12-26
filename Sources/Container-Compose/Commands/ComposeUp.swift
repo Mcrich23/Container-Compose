@@ -221,9 +221,8 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         if let volumes = dockerCompose.volumes {
             print("\n--- Processing Volumes ---")
             for (volumeName, volumeConfig) in volumes {
-                guard let volumeConfig else { continue }
                 try Task.checkCancellation()
-                try await createVolume(name: volumeName, config: volumeConfig)
+                try await createVolume(name: volumeName, config: volumeConfig ?? Volume())
             }
             print("--- Volumes Processed ---\n")
         }
@@ -648,11 +647,11 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
 
         if volumeConfig.external?.isExternal == true {
             print("Info: Volume '\(volumeName)' is declared as external.")
-            print("This tool assumes external volume '\(actualVolumeName)' already exists and will not attempt to create it.")
+            _ = try await ClientVolume.inspect(actualVolumeName)
             return
         }
 
-        if (try? await ClientVolume.inspect(actualVolumeName)) != nil {
+        if try await ClientVolume.list().contains(where: { $0.name == actualVolumeName }) {
             print("Volume '\(actualVolumeName)' already exists")
             return
         }
@@ -662,7 +661,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
             name: actualVolumeName,
             driver: volumeConfig.driver ?? "local",
             driverOpts: volumeConfig.driver_opts ?? [:],
-            labels: volumeConfig.labels ?? [:]
+            labels: ComposeResources.labels(project: projectName, existing: volumeConfig.labels ?? [:])
         )
         print("Volume '\(actualVolumeName)' created")
     }
@@ -824,7 +823,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         // Add volume mounts
         if let volumes = service.volumes {
             for volume in volumes {
-                let args = try await configVolume(volume, from: dockerCompose)
+                let args = try await configVolume(volume, serviceName: serviceName, from: dockerCompose)
                 runCommandArgs.append(contentsOf: args)
             }
         }
@@ -1279,8 +1278,20 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         return imageToRun
     }
 
-    private func configVolume(_ volume: String, from dockerCompose: DockerCompose) async throws -> [String] {
-        try composeVolumeToRunArgs(
+    private func configVolume(_ volume: String, serviceName: String, from dockerCompose: DockerCompose) async throws -> [String] {
+        if !volume.contains(":") && volume.hasPrefix("/") {
+            let name = "\(projectName)_anonymous_\(UUID().uuidString.lowercased())"
+            var labels = ComposeResources.labels(project: projectName)
+            labels[ComposeResources.anonymousServiceKey] = serviceName
+            _ = try await ClientVolume.create(name: name, labels: labels)
+            return ["-v", "\(name):\(volume)"]
+        }
+        let source = String(volume.split(separator: ":", maxSplits: 1).first ?? "")
+        if volume.contains(":"), !source.contains("/"), !source.hasPrefix(".") {
+            let definition = (dockerCompose.volumes?[source] ?? nil) ?? Volume()
+            try await createVolume(name: source, config: definition)
+        }
+        return try composeVolumeToRunArgs(
             volume,
             composeDirectory: composeDirectory,
             fileManager: fileManager,
