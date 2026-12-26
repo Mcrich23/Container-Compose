@@ -44,6 +44,9 @@ public struct ComposeDown: AsyncParsableCommand {
     @Flag(help: "Remove containers labeled for this project whose services are absent from the Compose file")
     var removeOrphans = false
 
+    @Flag(name: .shortAndLong, help: "Remove owned named and anonymous volumes unused by surviving containers")
+    var volumes = false
+
     @Option(name: .long, help: "Shutdown timeout in seconds")
     var timeout: Int32?
 
@@ -80,6 +83,7 @@ public struct ComposeDown: AsyncParsableCommand {
         }
 
         try await stop(project)
+        try await ComposeResources.cleanup(project: project, volumes: volumes, wholeProject: services.isEmpty)
     }
 
     private func stop(_ project: ComposeProject) async throws {

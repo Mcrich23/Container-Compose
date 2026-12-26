@@ -25,7 +25,65 @@ import Testing
 @Suite("Compose Down Tests", .containerDependent, .serialized)
 struct ComposeDownTests {
 
-    @Test("Down stops dependents first and leaves inactive services running")
+    @Test("Cleanup requires ownership and preserves external resources")
+    func resourceOwnership() async throws {
+        let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: "services: {}")
+        defer { try? FileManager.default.removeItem(at: project.base) }
+        let owned = "\(project.name)_owned".lowercased()
+        let legacy = "\(project.name)_legacy"
+        let external = "\(project.name)_external"
+        try "services: {}\nvolumes:\n  external:\n    name: \(external)\n    external: true\n".write(to: project.url, atomically: true, encoding: .utf8)
+        defer {
+            try? await ClientVolume.delete(name: owned)
+            try? await ClientVolume.delete(name: legacy)
+            try? await ClientVolume.delete(name: external)
+        }
+        _ = try await ClientVolume.create(name: owned, labels: ComposeResources.labels(project: project.name))
+        _ = try await ClientVolume.create(name: legacy)
+        _ = try await ClientVolume.create(name: external, labels: ComposeResources.labels(project: project.name))
+        let down = try ComposeDown.parse(["--cwd", project.base.path, "--volumes"])
+        try await down.run()
+        let volumes = try await ClientVolume.list()
+        #expect(!volumes.contains { $0.name == owned })
+        #expect(volumes.contains { $0.name == legacy })
+        #expect(volumes.contains { $0.name == external })
+    }
+
+    @Test("Down with a service keeps shared and unrelated volumes when no containers remain")
+    func selectedServiceVolumes() async throws {
+        let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: """
+            services:
+              web:
+                image: alpine
+                volumes: ["cache:/cache", "shared:/shared"]
+              db:
+                image: alpine
+                volumes: ["data:/data", "shared:/shared"]
+            volumes:
+              data: {}
+              shared: {}
+              cache: {}
+              unused: {}
+            """)
+        var created = Set<String>()
+        defer {
+            for name in created {
+                try? await ClientVolume.delete(name: name)
+            }
+            try? FileManager.default.removeItem(at: project.base)
+        }
+        for key in ["cache", "shared", "data", "unused"] {
+            let name = "\(project.name)_\(key)"
+            _ = try await ClientVolume.create(name: name, labels: ComposeResources.labels(project: project.name))
+            created.insert(name)
+        }
+        let down = try ComposeDown.parse(["--cwd", project.base.path, "-v", "web"])
+        try await down.run()
+        let remaining = Set(try await ClientVolume.list().map(\.name)).intersection(created)
+        #expect(remaining == created.subtracting(["\(project.name)_cache"]))
+    }
+
+    @Test("Reverse teardown preserves resources attached to an inactive service")
     func orderAndSurvivingResources() async throws {
         let marker = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
         try FileManager.default.createDirectory(at: marker, withIntermediateDirectories: true)
@@ -40,11 +98,14 @@ struct ComposeDownTests {
                 image: alpine:latest
                 depends_on: [base]
                 command: [sh, -c, "trap 'echo dependent >> /marker/order; exit 0' TERM; touch /marker/dependent; while true; do sleep 1; done"]
-                volumes: ["\(marker.path):/marker"]
+                volumes: ["\(marker.path):/marker", "/anonymous"]
               survivor:
                 image: alpine:latest
                 profiles: [keep]
                 command: [sleep, '300']
+                volumes: ["data:/data"]
+            volumes:
+              data: {}
             """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
         defer {
@@ -57,7 +118,7 @@ struct ComposeDownTests {
                || !FileManager.default.fileExists(atPath: marker.appending(path: "dependent").path)), Date() < deadline {
             try await Task.sleep(for: .milliseconds(100))
         }
-        let down = try ComposeDown.parse(["--cwd", project.base.path, "--remove-orphans"])
+        let down = try ComposeDown.parse(["--cwd", project.base.path, "--volumes", "--remove-orphans"])
         try await down.run()
         let order = try String(contentsOf: marker.appending(path: "order"), encoding: .utf8)
         #expect(order.split(separator: "\n") == ["dependent", "base"])
@@ -66,6 +127,10 @@ struct ComposeDownTests {
         }
         #expect(survivors.count == 1)
         #expect(survivors.first?.configuration.labels["com.docker.compose.service"] == "survivor")
+        let remainingVolumes = try await ClientVolume.list().filter {
+            ComposeResources.owns($0.labels, project: project.name)
+        }
+        #expect(remainingVolumes.map(\.name) == ["\(project.name)_data"])
     }
 
     @Test("What goes up must come down - two containers")
