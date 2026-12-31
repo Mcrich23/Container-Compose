@@ -301,6 +301,49 @@ func composeNamedVolumeName(
     return "\(projectName)_\(source)"
 }
 
+/// Named volumes `up` creates for a project: declared top-level volumes plus
+/// named sources referenced by services. Bind mounts and external volumes are
+/// omitted so `down --volumes` matches Compose cleanup without touching host
+/// paths or pre-existing external volumes.
+func composeProjectNamedVolumeNames(
+    compose: DockerCompose,
+    projectName: String
+) -> Set<String> {
+    var sources = Set((compose.volumes ?? [:]).keys)
+    for service in compose.services.values.compactMap({ $0 }) {
+        sources.formUnion(composeNamedVolumeSources(of: service))
+    }
+    return composeNamedVolumeNames(sources: sources, compose: compose, projectName: projectName)
+}
+
+/// Named volume sources referenced by a service's `volumes` entries, before
+/// project prefixing. Bind mounts are skipped.
+func composeNamedVolumeSources(of service: Service) -> Set<String> {
+    var sources = Set<String>()
+    for entry in service.volumes ?? [] {
+        guard let source = entry.split(separator: ":", maxSplits: 1).first.map(String.init) else { continue }
+        // Matches how `up` tells bind mounts from named volumes.
+        if !source.contains("/"), !source.hasPrefix(".") {
+            sources.insert(source)
+        }
+    }
+    return sources
+}
+
+/// The names `up` creates `sources` under, omitting external volumes.
+func composeNamedVolumeNames(
+    sources: Set<String>,
+    compose: DockerCompose,
+    projectName: String
+) -> Set<String> {
+    let definitions = compose.volumes ?? [:]
+    return Set(sources.compactMap { source in
+        let definition = definitions[source] ?? nil
+        guard definition?.external?.isExternal != true else { return nil }
+        return composeNamedVolumeName(source: source, projectName: projectName, volumeDefinition: definition)
+    })
+}
+
 extension String: @retroactive Error {}
 
 /// A structure representing the result of a command-line process execution.

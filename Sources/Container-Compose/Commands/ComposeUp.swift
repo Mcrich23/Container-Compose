@@ -25,6 +25,7 @@ import ArgumentParser
 import ContainerCommands
 import ContainerAPIClient
 import ContainerXPC
+import ContainerResource
 import ContainerizationExtras
 import Foundation
 @preconcurrency import Rainbow
@@ -72,11 +73,6 @@ private actor ForegroundRunHandle {
     func exitCodeIfCompleted() -> Int32? { exitCode }
 }
 
-struct ComposeContainerStopTarget: Sendable {
-    let containerName: String
-    let timeoutInSeconds: Int32
-}
-
 public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     public init() {}
 
@@ -115,6 +111,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     /// Project name namespacing this run's containers; set once at the top of
     /// `run()` from the shared resolution, before anything reads it.
     private var projectName = ""
+    private var foreground: ForegroundSession? { ForegroundSession.current }
     /// Apple `container` DNS domain to use for inter-container resolution. Derived
     /// from `projectName` (sanitized to a valid DNS label). `nil` if the project
     /// name produces no usable label.
@@ -139,6 +136,19 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     ]
 
     public mutating func run() async throws {
+        guard !detach else {
+            try await startServices()
+            return
+        }
+
+        let session = ForegroundSession()
+        try await session.run { [self] in
+            var command = self
+            try await command.startServices()
+        }
+    }
+
+    private mutating func startServices() async throws {
         // Load, decode, and resolve the compose project (shared resolution:
         // topologically ordered services, filtered by explicit names and
         // active Compose profiles).
@@ -158,7 +168,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         if dockerCompose.name != nil {
             print("Info: Docker Compose project name parsed as: \(projectName)")
             print(
-                "Note: The 'name' field affects generated container names and default named-volume names. Full project-level isolation for other resources is not implemented by this tool."
+                "Note: The project name scopes generated container, network, and volume names."
             )
         } else {
             print("Info: No 'name' field found in docker-compose.yml. Using directory name as project name: \(projectName)")
@@ -184,8 +194,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
 
         // Fail fast on a typo'd/unknown service name, matching `docker compose up
         // <svc>` ("no such service: <svc>"). Without this an unknown name selected
-        // nothing and a foreground `up` then blocked forever in
-        // `runForegroundUntilStopped` instead of returning.
+        // nothing and a foreground `up` then waited forever.
         let allServices: [(serviceName: String, service: Service)] = dockerCompose.services.compactMap { name, service in
             guard let service else { return nil }
             return (name, service)
@@ -194,6 +203,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         // Stop Services. Pass every name a previous run might have used (legacy
         // dashed, dotted DNS-mode, and explicit container_name) so the cleanup
         // catches whichever shape exists on disk.
+        try Task.checkCancellation()
         try await stopExistingContainers(project.services, remove: true)
 
         // Process top-level networks
@@ -201,9 +211,16 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         if let networks = dockerCompose.networks {
             print("\n--- Processing Networks ---")
             for (networkName, networkConfig) in networks {
+                try Task.checkCancellation()
                 try await setupNetwork(name: networkName, config: networkConfig)
             }
             print("--- Networks Processed ---\n")
+        }
+
+        if #available(macOS 26, *), dockerCompose.networks?["default"] == nil,
+           project.services.contains(where: { $0.service.networks?.isEmpty != false }) {
+            try Task.checkCancellation()
+            try await setupNetwork(name: "default", config: dockerCompose.networks?["default"] ?? nil)
         }
 
         // Process top-level volumes
@@ -211,8 +228,8 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         if let volumes = dockerCompose.volumes {
             print("\n--- Processing Volumes ---")
             for (volumeName, volumeConfig) in volumes {
-                guard let volumeConfig else { continue }
-                try await createVolume(name: volumeName, config: volumeConfig)
+                try Task.checkCancellation()
+                try await createVolume(name: volumeName, config: volumeConfig ?? Volume())
             }
             print("--- Volumes Processed ---\n")
         }
@@ -222,137 +239,12 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
 
         print(project.services.map(\.serviceName))
         for target in project.services {
+            try Task.checkCancellation()
             try await configService(target.service, serviceName: target.serviceName, from: dockerCompose)
         }
 
-        if !detach {
-            let stopTargets = project.services.map {
-                ComposeContainerStopTarget(
-                    containerName: containerName(for: $0.serviceName),
-                    timeoutInSeconds: $0.service.stopTimeoutInSeconds
-                )
-            }
-            await runForegroundUntilStopped(containerTargets: stopTargets)
-        }
-    }
-
-    /// Foreground (`up` without `--detach`) behavior, matching `docker compose up`:
-    ///   - Ctrl-C (SIGINT) / `kill` (SIGTERM) gracefully stops the project's
-    ///     containers, then exits. A second signal forces an immediate exit.
-    ///   - If the containers stop on their own — or via `container compose down`
-    ///     from another shell — `up` returns instead of hanging forever.
-    ///
-    /// Takes resolved container names paired with their Compose stop timeouts:
-    /// a service's container may be named via explicit `container_name` or the
-    /// dotted `<service>.<dnsDomain>` DNS convention, not just `<project>-<service>`.
-    func runForegroundUntilStopped(containerTargets: [ComposeContainerStopTarget]) async -> Never {
-        let containerNames = containerTargets.map(\.containerName)
-
-        // Exit once the containers stop by themselves or are stopped externally.
-        if !containerNames.isEmpty {
-            Task {
-                await Self.waitUntilAllContainersStopped(containerNames)
-                print("\nAll containers have stopped.")
-                Foundation.exit(0)
-            }
-        }
-
-        // Bridge SIGINT/SIGTERM into an async stream. The `ContainerCommands`
-        // invoked during `up` leave these signals neutered (SIG_IGN) via
-        // ContainerAPIService's async signal machinery, so a foreground `up`
-        // previously ignored Ctrl-C. A `DispatchSource` signal source observes
-        // them regardless of disposition.
-        let signals = Self.makeSignalStream([SIGINT, SIGTERM])
-        var stopping = false
-        for await _ in signals {
-            if !stopping {
-                stopping = true
-                print("\nGracefully stopping... (press Ctrl+C again to force)")
-                Task {
-                    await Self.stopContainers(containerTargets)
-                    Foundation.exit(0)
-                }
-            } else {
-                print("\nForcing stop.")
-                Task {
-                    await Self.killContainers(containerNames)
-                    Foundation.exit(130)
-                }
-            }
-        }
-        Foundation.exit(0)
-    }
-
-    /// An `AsyncStream` of the given signals, delivered via `DispatchSource` so
-    /// they're received even after the disposition has been set to `SIG_IGN`.
-    private static func makeSignalStream(_ signals: [Int32]) -> AsyncStream<Int32> {
-        AsyncStream { continuation in
-            let queue = DispatchQueue(label: "container-compose.signals")
-            let sources: [DispatchSourceSignal] = signals.map { sig in
-                // Ignore the default action so the DispatchSource alone handles it.
-                signal(sig, SIG_IGN)
-                let source = DispatchSource.makeSignalSource(signal: sig, queue: queue)
-                source.setEventHandler { continuation.yield(sig) }
-                source.resume()
-                return source
-            }
-            continuation.onTermination = { _ in sources.forEach { $0.cancel() } }
-        }
-    }
-
-    /// Gracefully stops (without removing) the named containers — the
-    /// `docker compose up` Ctrl-C contract leaves stopped containers in place.
-    private static func stopContainers(_ containerTargets: [ComposeContainerStopTarget]) async {
-        let client = ContainerClient()
-        for target in containerTargets {
-            guard let container = try? await client.get(id: target.containerName) else { continue }
-            print("Stopping container: \(target.containerName)")
-            do {
-                try await client.stop(
-                    id: container.id,
-                    opts: ComposeStopOptions.resolve(timeoutInSeconds: target.timeoutInSeconds)
-                )
-            } catch {
-                print("Error stopping container \(target.containerName): \(error)")
-            }
-        }
-    }
-
-    /// Force-stops the named containers with SIGKILL — the second-Ctrl-C
-    /// contract, matching `docker compose up`'s "press Ctrl+C again to force".
-    private static func killContainers(_ containerNames: [String]) async {
-        let client = ContainerClient()
-        for name in containerNames {
-            guard let container = try? await client.get(id: name) else { continue }
-            print("Killing container: \(name)")
-            try? await client.kill(id: container.id, signal: "SIGKILL")
-        }
-    }
-
-    /// Polls until every named container has been observed running at least once
-    /// and then none remain running (stopped naturally or via `down`). Requiring
-    /// "seen running first" avoids returning before the containers have started.
-    private static func waitUntilAllContainersStopped(_ containerNames: [String], interval: TimeInterval = 1.0) async {
-        let client = ContainerClient()
-        // `runForegroundUntilStopped` is only reached after `configService` has
-        // already confirmed every container started (running or completed), so
-        // treat them all as already observed: a `.stopped` container from here on
-        // is one that exited, not one that hasn't started yet. Without this, a
-        // fast one-shot that exits before the first poll would never be observed
-        // `.running` and foreground `up` would hang forever.
-        var seenRunning = Set<String>(containerNames)
-        while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
-            var running = Set<String>()
-            for name in containerNames {
-                if let container = try? await client.get(id: name), container.status == .running {
-                    running.insert(name)
-                }
-            }
-            seenRunning.formUnion(running)
-            if seenRunning.count == containerNames.count && running.isEmpty {
-                return
-            }
+        if let foreground {
+            try await foreground.waitForContainers()
         }
     }
 
@@ -676,6 +568,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let client = ContainerClient()
         for target in targets {
             for name in target.candidateContainerNames {
+                try Task.checkCancellation()
                 guard let container = try? await client.get(id: name) else { continue }
 
                 // Never delete another project's container on a name collision;
@@ -695,6 +588,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
                 } catch {
                     print("Error Stopping Container: \(error)")
                 }
+                try Task.checkCancellation()
                 if remove {
                     do {
                         try await client.delete(id: container.id)
@@ -743,7 +637,8 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let cmd = "grep -qF '\(line)' /etc/hosts 2>/dev/null || echo '\(line)' >> /etc/hosts"
         let process = Process()
         process.launchPath = "/usr/bin/env"
-        process.arguments = ["container", "exec", containerID, "sh", "-c", cmd]
+        // /etc/hosts belongs to root even when the service runs as a non-root user.
+        process.arguments = ["container", "exec", "--user", "0", containerID, "sh", "-c", cmd]
         process.standardOutput = Pipe()
         process.standardError = Pipe()
         do { try process.run() } catch { return }
@@ -759,11 +654,11 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
 
         if volumeConfig.external?.isExternal == true {
             print("Info: Volume '\(volumeName)' is declared as external.")
-            print("This tool assumes external volume '\(actualVolumeName)' already exists and will not attempt to create it.")
+            _ = try await ClientVolume.inspect(actualVolumeName)
             return
         }
 
-        if (try? await ClientVolume.inspect(actualVolumeName)) != nil {
+        if try await ClientVolume.list().contains(where: { $0.name == actualVolumeName }) {
             print("Volume '\(actualVolumeName)' already exists")
             return
         }
@@ -773,70 +668,27 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
             name: actualVolumeName,
             driver: volumeConfig.driver ?? "local",
             driverOpts: volumeConfig.driver_opts ?? [:],
-            labels: volumeConfig.labels ?? [:]
+            labels: ComposeResources.labels(project: projectName, existing: volumeConfig.labels ?? [:])
         )
         print("Volume '\(actualVolumeName)' created")
     }
 
     private func setupNetwork(name networkName: String, config networkConfig: Network?) async throws {
-        let actualNetworkName = networkConfig?.name ?? networkName  // Use explicit name or key as name
-
-        if let externalNetwork = networkConfig?.external, externalNetwork.isExternal {
-            print("Info: Network '\(networkName)' is declared as external.")
-            print("This tool assumes external network '\(externalNetwork.name ?? actualNetworkName)' already exists and will not attempt to create it.")
-        } else {
-            let networkCreateArgs: [String] = ["network", "create"]
-
-            #warning("Docker Compose Network Options Not Supported")
-            // Add driver and driver options
-            if let driver = networkConfig?.driver, !driver.isEmpty {
-                //                    networkCreateArgs.append("--driver")
-                //                    networkCreateArgs.append(driver)
-                print("Network Driver Detected, But Not Supported")
+        let name = ComposeResources.networkName(networkName, config: networkConfig, project: projectName)
+        let client = NetworkClient()
+        let existing = try await client.list()
+        if networkConfig?.external?.isExternal == true {
+            guard existing.contains(where: { $0.id == name }) else {
+                throw ValidationError("External network '\(name)' does not exist")
             }
-            if let driverOpts = networkConfig?.driver_opts, !driverOpts.isEmpty {
-                //                    for (optKey, optValue) in driverOpts {
-                //                        networkCreateArgs.append("--opt")
-                //                        networkCreateArgs.append("\(optKey)=\(optValue)")
-                //                    }
-                print("Network Options Detected, But Not Supported")
-            }
-            // Add various network flags
-            if networkConfig?.attachable == true {
-                //                    networkCreateArgs.append("--attachable")
-                print("Network Attachable Flag Detected, But Not Supported")
-            }
-            if networkConfig?.enable_ipv6 == true {
-                //                    networkCreateArgs.append("--ipv6")
-                print("Network IPv6 Flag Detected, But Not Supported")
-            }
-            if networkConfig?.isInternal == true {
-                //                    networkCreateArgs.append("--internal")
-                print("Network Internal Flag Detected, But Not Supported")
-            }  // CORRECTED: Use isInternal
-
-            // Add labels
-            if let labels = networkConfig?.labels, !labels.isEmpty {
-                print("Network Labels Detected, But Not Supported")
-                //                    for (labelKey, labelValue) in labels {
-                //                        networkCreateArgs.append("--label")
-                //                        networkCreateArgs.append("\(labelKey)=\(labelValue)")
-                //                    }
-            }
-
-            print("Creating network: \(networkName) (Actual name: \(actualNetworkName))")
-            print("Executing container network create: container \(networkCreateArgs.joined(separator: " "))")
-            guard (try? await NetworkClient().get(id: actualNetworkName)) == nil else {
-                print("Network '\(networkName)' already exists")
-                return
-            }
-            let commands = [actualNetworkName]
-            
-            let networkCreate = try Application.NetworkCreate.parse(commands + logging.passThroughCommands())
-
-            try await networkCreate.run()
-            print("Network '\(networkName)' created")
+            return
         }
+        guard !existing.contains(where: { $0.id == name }) else { return }
+        let config = try NetworkConfiguration(
+            name: name, mode: networkConfig?.isInternal == true ? .hostOnly : .nat,
+            labels: ResourceLabels(ComposeResources.labels(project: projectName, existing: networkConfig?.labels ?? [:])),
+            plugin: "container-network-vmnet")
+        _ = try await client.create(configuration: config)
     }
 
     // MARK: Compose Service Level Functions
@@ -913,6 +765,9 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         var labels = service.labels ?? [:]
         labels["com.docker.compose.project"] = projectName
         labels["com.docker.compose.service"] = serviceName
+        if let foreground {
+            labels[ForegroundSession.label] = foreground.id
+        }
         for key in labels.keys.sorted() {
             runCommandArgs.append(contentsOf: ["--label", "\(key)=\(labels[key] ?? "")"])
         }
@@ -932,7 +787,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         // Add volume mounts
         if let volumes = service.volumes {
             for volume in volumes {
-                let args = try await configVolume(volume, from: dockerCompose)
+                let args = try await configVolume(volume, serviceName: serviceName, from: dockerCompose)
                 runCommandArgs.append(contentsOf: args)
             }
         }
@@ -965,11 +820,9 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
          }
 
         // Connect to specified networks
-        if let serviceNetworks = service.networks {
+        if let serviceNetworks = service.networks, !serviceNetworks.isEmpty {
             for network in serviceNetworks {
-                let resolvedNetwork = network
-                // Use the explicit network name from top-level definition if available, otherwise resolved name
-                let networkToConnect = dockerCompose.networks?[network]??.name ?? resolvedNetwork
+                let networkToConnect = ComposeResources.networkName(network, config: dockerCompose.networks?[network] ?? nil, project: projectName)
                 runCommandArgs.append("--network")
                 let networkTranslation = Self.networkRunArg(
                     network: networkToConnect,
@@ -986,11 +839,8 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
             print(
                 "Info: Service '\(serviceName)' is configured to connect to networks: \(serviceNetworks.joined(separator: ", ")) ascertained from networks attribute in \(composePath)."
             )
-            print(
-                "Note: This tool assumes custom networks are defined at the top-level 'networks' key or are pre-existing. This tool does not create implicit networks for services if not explicitly defined at the top-level."
-            )
-        } else {
-            print("Note: Service '\(serviceName)' is not explicitly connected to any networks. It will likely use the default bridge network.")
+        } else if #available(macOS 26, *) {
+            runCommandArgs += ["--network", ComposeResources.networkName("default", config: dockerCompose.networks?["default"] ?? nil, project: projectName)]
         }
 
         // Apple Container 1.0.0 does not expose a `container run` hostname flag.
@@ -1030,7 +880,8 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
             // so gateway detection sees the same values used to write the hosts file.
             let resolvedEntries = extraHosts
             let needsGateway = resolvedEntries.contains { $0.hasSuffix(":host-gateway") }
-            let resolvedNetworkName = service.networks?.first ?? "default"
+            let networkKey = service.networks?.first ?? "default"
+            let resolvedNetworkName = ComposeResources.networkName(networkKey, config: dockerCompose.networks?[networkKey] ?? nil, project: projectName)
             let hostGatewayIP = needsGateway ? Self.resolveHostGatewayIP(networkName: resolvedNetworkName) : ""
 
             var hostsFileLines = ["127.0.0.1 localhost", "::1 localhost"]
@@ -1185,6 +1036,8 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
                 try await Self.waitForInitExitCode(containerName: detachedContainerName)
             }, for: detachedContainerName)
         } else {
+            try Task.checkCancellation()
+            let target = ForegroundSession.Target(name: containerName, options: ComposeStopOptions.resolve(for: service))
             let runHandle = ForegroundRunHandle()
             foregroundRunHandle = runHandle
             Task { [self, selectedColor, activity, runHandle] in
@@ -1201,15 +1054,17 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
                     let exitCode = try await streamCommand(
                         "container",
                         args: ["run"] + runCommandArgs,
+                        target: target,
                         onStdout: handleOutput,
                         onStderr: handleOutput
                     )
                     await runHandle.complete(exitCode)
-                    if exitCode != 0 {
+                    if exitCode != 0, await foreground?.isStopping != true {
                         fputs("Error: Service '\(serviceName)' exited with status \(exitCode).\n", stderr)
                     }
                 } catch {
                     await runHandle.complete(-1)
+                    guard await foreground?.isStopping != true else { return }
                     fputs("Error starting service '\(serviceName)': \(error)\n", stderr)
                 }
             }
@@ -1265,10 +1120,13 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         let startPeriod = Healthcheck.parseDuration(healthcheck.start_period, default: 0)
 
         if startPeriod > 0 {
+            print("Waiting for the health check for \(serviceName)...")
+            fflush(stdout)
             try await Task.sleep(nanoseconds: UInt64(startPeriod * 1_000_000_000))
         }
 
         for attempt in 1...retries {
+            try Task.checkCancellation()
             let exitCode = try await streamCommand(
                 "container",
                 args: ["exec", containerName] + execArguments,
@@ -1341,7 +1199,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         var commands = [contextURL.path]
 
         // Add build arguments
-        for (key, value) in buildConfig.args ?? [:] {
+        for (key, value) in try resolvedBuildArguments(buildConfig.args, environment: ProcessInfo.processInfo.environment) {
             commands.append(contentsOf: ["--build-arg", "\(key)=\(value)"])
         }
 
@@ -1380,8 +1238,20 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         return imageToRun
     }
 
-    private func configVolume(_ volume: String, from dockerCompose: DockerCompose) async throws -> [String] {
-        try composeVolumeToRunArgs(
+    private func configVolume(_ volume: String, serviceName: String, from dockerCompose: DockerCompose) async throws -> [String] {
+        if !volume.contains(":") && volume.hasPrefix("/") {
+            let name = "\(projectName)_anonymous_\(UUID().uuidString.lowercased())"
+            var labels = ComposeResources.labels(project: projectName)
+            labels[ComposeResources.anonymousServiceKey] = serviceName
+            _ = try await ClientVolume.create(name: name, labels: labels)
+            return ["-v", "\(name):\(volume)"]
+        }
+        let source = String(volume.split(separator: ":", maxSplits: 1).first ?? "")
+        if volume.contains(":"), !source.contains("/"), !source.hasPrefix(".") {
+            let definition = (dockerCompose.volumes?[source] ?? nil) ?? Volume()
+            try await createVolume(name: source, config: definition)
+        }
+        return try composeVolumeToRunArgs(
             volume,
             composeDirectory: composeDirectory,
             fileManager: fileManager,
@@ -1492,49 +1362,52 @@ extension ComposeUp {
     func streamCommand(
         _ command: String,
         args: [String] = [],
+        target: ForegroundSession.Target? = nil,
         onStdout: @escaping (@Sendable (String) -> Void),
         onStderr: @escaping (@Sendable (String) -> Void)
     ) async throws -> Int32 {
-        try await withCheckedThrowingContinuation { continuation in
-            let process = Process()
-            let stdoutPipe = Pipe()
-            let stderrPipe = Pipe()
+        let process = Process()
+        let stdoutPipe = Pipe()
+        let stderrPipe = Pipe()
 
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-            process.arguments = [command] + args
-            process.currentDirectoryURL = URL(fileURLWithPath: cwd)
-            process.standardOutput = stdoutPipe
-            process.standardError = stderrPipe
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
+        process.arguments = [command] + args
+        process.currentDirectoryURL = URL(fileURLWithPath: cwd)
+        process.standardOutput = stdoutPipe
+        process.standardError = stderrPipe
 
-            var childEnvironment = ProcessInfo.processInfo.environment
-            childEnvironment["PATH"] = mergedExecutablePath(existing: childEnvironment["PATH"])
-            process.environment = childEnvironment
+        var childEnvironment = ProcessInfo.processInfo.environment
+        childEnvironment["PATH"] = mergedExecutablePath(existing: childEnvironment["PATH"])
+        process.environment = childEnvironment
 
-            let stdoutHandle = stdoutPipe.fileHandleForReading
-            let stderrHandle = stderrPipe.fileHandleForReading
+        let stdoutHandle = stdoutPipe.fileHandleForReading
+        let stderrHandle = stderrPipe.fileHandleForReading
 
-            stdoutHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty else { return }
-                if let string = String(data: data, encoding: .utf8) {
-                    onStdout(string)
-                }
+        stdoutHandle.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            if let string = String(data: data, encoding: .utf8) {
+                onStdout(string)
             }
+        }
 
-            stderrHandle.readabilityHandler = { handle in
-                let data = handle.availableData
-                guard !data.isEmpty else { return }
-                if let string = String(data: data, encoding: .utf8) {
-                    onStderr(string)
-                }
+        stderrHandle.readabilityHandler = { handle in
+            let data = handle.availableData
+            guard !data.isEmpty else { return }
+            if let string = String(data: data, encoding: .utf8) {
+                onStderr(string)
             }
+        }
 
-            process.terminationHandler = { proc in
-                stdoutHandle.readabilityHandler = nil
-                stderrHandle.readabilityHandler = nil
-                continuation.resume(returning: proc.terminationStatus)
-            }
-
+        defer {
+            stdoutHandle.readabilityHandler = nil
+            stderrHandle.readabilityHandler = nil
+        }
+        if let foreground {
+            return try await foreground.runProcess(process, target: target)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            process.terminationHandler = { continuation.resume(returning: $0.terminationStatus) }
             do {
                 try process.run()
             } catch {

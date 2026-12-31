@@ -27,11 +27,6 @@ import TestHelpers
 @Suite("Compose Up Tests - Entrypoint + Command", .containerDependent, .serialized)
 struct ComposeUpEntrypointTests {
 
-    func stopInstance(location: URL) async throws {
-        var composeDown = try ComposeDown.parse(["--cwd", location.path(percentEncoded: false)])
-        try await composeDown.run()
-    }
-
     @Test("sh -c + multi-line command runs the script (regression for #77)")
     func shHeredocCommandRuns() async throws {
         // The multi-line command exits 0 only when the script is delivered intact.
@@ -51,6 +46,7 @@ struct ComposeUpEntrypointTests {
                 sleep 30
         """
         let project = try DockerComposeYamlFiles.copyYamlToTemporaryLocation(yaml: yaml)
+        defer { await removeComposeProject(at: project.base) }
 
         var composeUp = try ComposeUp.parse([
             "-d", "--cwd", project.base.path(percentEncoded: false),
@@ -68,7 +64,5 @@ struct ComposeUpEntrypointTests {
         #expect(container != nil, "expected container '\(containerID)' to exist")
         #expect(container?.status == .running,
                 "container should be running — broken code drops `command:` and sh exits with no script")
-
-        try? await stopInstance(location: project.base)
     }
 }

@@ -24,4 +24,24 @@ struct ComposeCommandParsingTests {
         let cmd = try Main.parseAsRoot(["-f", "my-compose.yaml", "up"]) as! ComposeUp
         #expect(cmd.projectOptions.composeFileOptions.composeFilename == "my-compose.yaml")
     }
+
+    @Test("ComposeDown accepts --volumes")
+    func composeDownAcceptsVolumesFlag() throws {
+        let cmd = try ComposeDown.parse(["--volumes"])
+        #expect(cmd.volumes)
+        #expect(!cmd.removeOrphans)
+    }
+
+    @Test("ComposeDown accepts -v")
+    func composeDownAcceptsShortVolumesFlag() throws {
+        let cmd = try ComposeDown.parse(["-v"])
+        #expect(cmd.volumes)
+    }
+
+    @Test("ComposeDown accepts --remove-orphans")
+    func composeDownAcceptsRemoveOrphansFlag() throws {
+        let cmd = try ComposeDown.parse(["--remove-orphans"])
+        #expect(cmd.removeOrphans)
+        #expect(!cmd.volumes)
+    }
 }
