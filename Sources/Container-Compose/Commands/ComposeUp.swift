@@ -101,6 +101,10 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     @Flag(name: [.customShort("b"), .customLong("build")])
     var rebuild: Bool = false
 
+    @Option(name: .long, help: "Override pull_policy for service images (always, missing, never).",
+            transform: { try PullPolicy.cliValue($0, allowed: [.always, .missing, .never]) })
+    var pull: PullPolicy?
+
     @Flag(name: .long, help: "Do not use cache")
     var noCache: Bool = false
 
@@ -691,27 +695,55 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         _ = try await client.create(configuration: config)
     }
 
+    /// Prepares the image, forcing a build after a failed missing-policy pull.
+    static func prepareServiceImage(
+        _ service: Service, serviceName: String, rebuild: Bool,
+        policyOverride: PullPolicy? = nil,
+        isLocal: (String) async throws -> Bool,
+        pull: (String) async throws -> Void,
+        build: (Build, Bool) async throws -> String
+    ) async throws -> String {
+        let policy = policyOverride ?? service.pull_policy ?? .missing
+        if let config = service.build, policy == .build || rebuild || service.image == nil {
+            return try await build(config, policy == .build || rebuild)
+        }
+        guard policy != .build else {
+            throw ValidationError("Service '\(serviceName)' uses pull_policy: build without build configuration")
+        }
+        guard let image = service.image else { throw ComposeError.imageNotFound(serviceName) }
+        if policy == .always {
+            try await pull(image)
+            return image
+        }
+        let local = try await isLocal(image)
+        if policy == .never && !local {
+            throw ValidationError("Image '\(image)' is unavailable locally for the requested platform (pull_policy: never)")
+        }
+        guard policy.shouldPull(image: image, local: local) else { return image }
+        do {
+            try await pull(image)
+            return image
+        } catch {
+            try Task.checkCancellation()
+            guard !(error is CancellationError), let config = service.build else { throw error }
+            return try await build(config, true)
+        }
+    }
+
     // MARK: Compose Service Level Functions
     private mutating func configService(_ service: Service, serviceName: String, from dockerCompose: DockerCompose) async throws {
         try waitForDependencyConditions(serviceName: serviceName, service: service)
 
-        var imageToRun: String
-        
         var runCommandArgs: [String] = []
 
-        // Handle 'build' configuration
-        if let buildConfig = service.build {
-            imageToRun = try await buildService(buildConfig, for: service, serviceName: serviceName)
-        } else if let img = service.image {
-            // Use specified image if no build config
-            // Pull image if necessary
-            try await pullImage(img, platform: service.effectivePullPlatform())
-            imageToRun = img
-        } else {
-            // Should not happen due to Service init validation, but as a fallback
-            throw ComposeError.imageNotFound(serviceName)
-        }
-        
+        let imageToRun = try await Self.prepareServiceImage(
+            service, serviceName: serviceName, rebuild: rebuild, policyOverride: pull,
+            isLocal: { try await PullPolicy.isLocal($0, platform: service.effectivePullPlatform()) },
+            pull: { try await pullImage($0, platform: service.effectivePullPlatform()) },
+            build: { config, force in
+                try await buildService(config, for: service, serviceName: serviceName, forceBuild: force)
+            })
+
         // Set Run Platform
         if let platform = service.platform {
             runCommandArgs.append(contentsOf: ["--platform", "\(platform)"])
@@ -1146,29 +1178,12 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     }
 
     private func pullImage(_ imageName: String, platform: String?) async throws {
-        let imageList = try await ClientImage.list()
-        // An image is considered already-local if any of:
-        //   - the stored reference matches `imageName` exactly (multi-path local builds, e.g. `myorg/foo:local`)
-        //   - the stored reference is `imageName` with a registry prefix (`docker.io/library/nginx:latest`
-        //     when the user wrote `nginx:latest` or `library/nginx:latest`)
-        //   - the last `/`-separated component of the stored reference matches `imageName`
-        //     (legacy fallback for short references like `alpine:latest`)
-        let exists = imageList.contains { ref in
-            let stored = ref.description.reference
-            return stored == imageName
-                || stored.hasSuffix("/\(imageName)")
-                || stored.components(separatedBy: "/").last == imageName
-        }
-        guard !exists else {
-            return
-        }
-
         print("Pulling Image \(imageName)...")
-        
+
         var commands = [
             imageName
         ]
-        
+
         if let platform {
             commands.append(contentsOf: ["--platform", platform])
         }
@@ -1185,11 +1200,11 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     ///   - serviceName: The fallback name for the image
     ///
     /// - Returns: Image Name (`String`)
-    private func buildService(_ buildConfig: Build, for service: Service, serviceName: String) async throws -> String {
+    private func buildService(_ buildConfig: Build, for service: Service, serviceName: String, forceBuild: Bool = false) async throws -> String {
         // Determine image tag for built image
         let imageToRun = service.image ?? "\(serviceName):latest"
-        let imageList = try await ClientImage.list()
-        if !rebuild, imageList.contains(where: { $0.description.reference.components(separatedBy: "/").last == imageToRun }) {
+        if !forceBuild,
+           try await PullPolicy.isLocal(imageToRun, platform: service.effectivePullPlatform()) {
             return imageToRun
         }
 
@@ -1205,7 +1220,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
 
         // Add Dockerfile path
         commands.append(contentsOf: ["--file", URL(fileURLWithPath: buildConfig.dockerfile ?? "Dockerfile", relativeTo: contextURL).path])
-        
+
         if let target = buildConfig.target, !target.isEmpty {
             commands.append(contentsOf: ["--target", target])
         }
@@ -1214,13 +1229,13 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         if noCache {
             commands.append("--no-cache")
         }
-        
+
         // Add OS/Arch
         commands.append(contentsOf: ["--platform", service.platform ?? "linux/arm64"])
-        
+
         // Add image name
         commands.append(contentsOf: ["--tag", imageToRun])
-        
+
         // Add CPU & Memory
         let cpuCount = Int64(service.deploy?.resources?.limits?.cpus ?? "2") ?? 2
         let memoryLimit = service.deploy?.resources?.limits?.memory ?? "2048MB"

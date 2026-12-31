@@ -42,6 +42,14 @@ public struct ComposePull: AsyncParsableCommand {
     @Flag(name: .long, help: "Also pull images for the services that requested services depend on")
     var includeDeps: Bool = false
 
+    @Option(name: .long, help: "Override pull_policy for service images (always, missing).",
+            transform: { try PullPolicy.cliValue($0, allowed: [.always, .missing]) })
+    var policy: PullPolicy?
+
+    func effectivePolicy(for service: Service) -> PullPolicy {
+        policy ?? service.pull_policy ?? .always
+    }
+
     @OptionGroup
     var project: ComposeProjectOptions
 
@@ -58,13 +66,30 @@ public struct ComposePull: AsyncParsableCommand {
         }
         try Service.validateRequestedServices(services, against: defined)
 
-        let targets = Self.pullTargets(in: resolved, requested: services, includeDeps: includeDeps)
+        let selected = Self.pullTargets(in: resolved, requested: services, includeDeps: includeDeps)
+        var targets: [ComposeProject.ServiceTarget] = []
+        var lookupFailed = false
+        // Services sharing an image can have different pull policies.
+        for target in selected {
+            do {
+                if try await includeInPullPlan(target.service) { targets.append(target) }
+            } catch {
+                try Task.checkCancellation()
+                if error is CancellationError { throw error }
+                print("Error checking image for \(target.serviceName): \(error)")
+                lookupFailed = true
+            }
+        }
+
         let (items, buildOnly) = Self.pullPlan(for: targets)
         for serviceName in buildOnly {
             // Build-only services have no image to pull; compose builds these.
             print("Skipping \(serviceName) (no image, built from a Dockerfile)")
         }
-        guard !items.isEmpty else { return }
+        guard !items.isEmpty else {
+            if lookupFailed { throw ExitCode.failure }
+            return
+        }
 
         let display = PullProgressDisplay(labels: items.map(\.label), interactive: isatty(STDOUT_FILENO) == 1)
         await display.start()
@@ -89,8 +114,21 @@ public struct ComposePull: AsyncParsableCommand {
             for await _ in group { startNext() }
         }
         await animation
-        if await display.hasFailures {
+        if await display.hasFailures || lookupFailed {
             throw ExitCode.failure
+        }
+    }
+
+    private func includeInPullPlan(_ service: Service) async throws -> Bool {
+        // Keep build-only services in the plan so it can report why they were skipped.
+        guard let image = service.image else { return true }
+        let policy = effectivePolicy(for: service)
+        switch policy {
+        case .never, .build: return false
+        case .always: return true
+        case .missing, .ifNotPresent:
+            let local = try await PullPolicy.isLocal(image, platform: service.effectivePullPlatform())
+            return policy.shouldPull(image: image, local: local)
         }
     }
 
