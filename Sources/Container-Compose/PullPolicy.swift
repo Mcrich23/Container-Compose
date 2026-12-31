@@ -15,6 +15,13 @@ public enum PullPolicy: String, Codable, Hashable {
         self = policy
     }
 
+    static func cliValue(_ value: String, allowed: [Self]) throws -> Self {
+        guard let policy = Self(rawValue: value), allowed.contains(policy) else {
+            throw ValidationError("Expected one of: \(allowed.map(\.rawValue).joined(separator: ", "))")
+        }
+        return policy
+    }
+
     func shouldPull(image: String, local: Bool) -> Bool {
         switch self {
         case .always: return true

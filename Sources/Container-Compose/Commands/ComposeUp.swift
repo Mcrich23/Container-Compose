@@ -101,6 +101,10 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     @Flag(name: [.customShort("b"), .customLong("build")])
     var rebuild: Bool = false
 
+    @Option(name: .long, help: "Override pull_policy for service images (always, missing, never).",
+            transform: { try PullPolicy.cliValue($0, allowed: [.always, .missing, .never]) })
+    var pull: PullPolicy?
+
     @Flag(name: .long, help: "Do not use cache")
     var noCache: Bool = false
 
@@ -694,11 +698,12 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     /// Prepares the image, forcing a build after a failed missing-policy pull.
     static func prepareServiceImage(
         _ service: Service, serviceName: String, rebuild: Bool,
+        policyOverride: PullPolicy? = nil,
         isLocal: (String) async throws -> Bool,
         pull: (String) async throws -> Void,
         build: (Build, Bool) async throws -> String
     ) async throws -> String {
-        let policy = service.pull_policy ?? .missing
+        let policy = policyOverride ?? service.pull_policy ?? .missing
         if let config = service.build, policy == .build || rebuild || service.image == nil {
             return try await build(config, policy == .build || rebuild)
         }
@@ -732,7 +737,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
         var runCommandArgs: [String] = []
 
         let imageToRun = try await Self.prepareServiceImage(
-            service, serviceName: serviceName, rebuild: rebuild,
+            service, serviceName: serviceName, rebuild: rebuild, policyOverride: pull,
             isLocal: { try await PullPolicy.isLocal($0, platform: service.effectivePullPlatform()) },
             pull: { try await pullImage($0, platform: service.effectivePullPlatform()) },
             build: { config, force in
