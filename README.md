@@ -56,7 +56,7 @@ Decoding a field does not guarantee it is applied at runtime. The table describe
 | --- | --- | --- | --- |
 | Project name and profiles | Partial | Uses `--project-name`, `COMPOSE_PROJECT_NAME`, top-level `name`, then the Compose file’s directory name, in that order. Supports profiles and explicit service selection. | Resource isolation is incomplete. |
 | Multiple files, `include`, `extends` | Unsupported | - | No file merging, includes or service inheritance. |
-| `image` and `platform` | Supported | Run services from an image and select their OS and architecture with `platform`. Image fetching follows `pull_policy`. | - |
+| `image` and `platform` | Supported | Run an image for the requested OS and architecture. | - |
 | `pull_policy` | Partial | Supports `always`, `never`, `missing` (`if_not_present`) and `build`. Under `missing`, images tagged `latest` are always pulled. | Time-based policies are unsupported. |
 | `build` | Partial | Accepts a context path or a mapping with `context`, `dockerfile`, map or list `args`, and `target`. The context defaults to `.`. Bare or null arguments inherit host values; missing values preserve Dockerfile defaults. | Other Compose build fields are not applied. |
 | Build paths | Partial | Build contexts are relative to the Compose file. Dockerfile paths are relative to the context and default to `Dockerfile`. | Paths beginning with `~` are not expanded. |

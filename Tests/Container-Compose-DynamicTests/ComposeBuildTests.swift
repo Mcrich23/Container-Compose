@@ -40,6 +40,26 @@ struct ComposeBuildTests {
 
     // MARK: - Tests
 
+    @Test("up builds a missing image when the registry is unreachable")
+    func missingImageBuildFallback() async throws {
+        let image = "127.0.0.1:1/compose-fallback-\(makeUID().lowercased()):latest"
+        let yaml = """
+        services:
+          app:
+            image: \(image)
+            pull_policy: missing
+            build: .
+            command: ["sleep", "60"]
+        """
+        let project = try writeBuildProject(yaml: yaml, dockerfile: "FROM alpine:3.20")
+        defer { await removeComposeProject(at: project.base, images: [image]) }
+        var up = try ComposeUp.parse(["-d", "--cwd", project.base.path(percentEncoded: false)])
+        try await up.run()
+        let container = try await ContainerClient().get(id: "\(project.name)-app")
+        #expect(container.status == .running)
+        #expect(try await imageExists(named: image))
+    }
+
     @Test("build preserves the platform architecture and variant")
     func buildPreservesPlatformVariant() async throws {
         let image = "compose-platform-\(UUID().uuidString.lowercased()):latest"

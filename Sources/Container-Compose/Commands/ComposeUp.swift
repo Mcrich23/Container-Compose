@@ -694,51 +694,49 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     /// Prepares the image, forcing a build after a failed missing-policy pull.
     static func prepareServiceImage(
         _ service: Service, serviceName: String, rebuild: Bool,
-        isLocal: () async throws -> Bool,
-        pull: () async throws -> Void,
-        build: (Bool) async throws -> String
+        isLocal: (String) async throws -> Bool,
+        pull: (String) async throws -> Void,
+        build: (Build, Bool) async throws -> String
     ) async throws -> String {
-        var result: String
         let policy = service.pull_policy ?? .missing
-        if policy == .build, service.build == nil {
+        if let config = service.build, policy == .build || rebuild || service.image == nil {
+            return try await build(config, policy == .build || rebuild)
+        }
+        guard policy != .build else {
             throw ValidationError("Service '\(serviceName)' uses pull_policy: build without build configuration")
         }
-        if service.build != nil, policy == .build || rebuild || service.image == nil {
-            result = try await build(false)
-        } else if let image = service.image {
-            let local = try await isLocal()
-            if policy == .never && !local {
-                throw ValidationError("Image '\(image)' is unavailable locally for the requested platform (pull_policy: never)")
-            }
-            result = image
-            if policy.shouldPull(image: image, local: local) {
-                do { try await pull() }
-                catch {
-                    guard policy == .missing || policy == .ifNotPresent, service.build != nil else { throw error }
-                    result = try await build(true)
-                }
-            }
-        } else {
-            throw ComposeError.imageNotFound(serviceName)
+        guard let image = service.image else { throw ComposeError.imageNotFound(serviceName) }
+        if policy == .always {
+            try await pull(image)
+            return image
         }
-
-        return result
+        let local = try await isLocal(image)
+        if policy == .never && !local {
+            throw ValidationError("Image '\(image)' is unavailable locally for the requested platform (pull_policy: never)")
+        }
+        guard policy.shouldPull(image: image, local: local) else { return image }
+        do {
+            try await pull(image)
+            return image
+        } catch {
+            try Task.checkCancellation()
+            guard !(error is CancellationError), let config = service.build else { throw error }
+            return try await build(config, true)
+        }
     }
 
     // MARK: Compose Service Level Functions
     private mutating func configService(_ service: Service, serviceName: String, from dockerCompose: DockerCompose) async throws {
         try waitForDependencyConditions(serviceName: serviceName, service: service)
 
-        var imageToRun: String
-
         var runCommandArgs: [String] = []
 
-        imageToRun = try await Self.prepareServiceImage(
+        let imageToRun = try await Self.prepareServiceImage(
             service, serviceName: serviceName, rebuild: rebuild,
-            isLocal: { try await PullPolicy.isLocal(service.image!, platform: service.effectivePullPlatform()) },
-            pull: { try await pullImage(service.image!, platform: service.effectivePullPlatform()) },
-            build: { force in
-                try await buildService(service.build!, for: service, serviceName: serviceName, forceBuild: force)
+            isLocal: { try await PullPolicy.isLocal($0, platform: service.effectivePullPlatform()) },
+            pull: { try await pullImage($0, platform: service.effectivePullPlatform()) },
+            build: { config, force in
+                try await buildService(config, for: service, serviceName: serviceName, forceBuild: force)
             })
 
         // Set Run Platform
@@ -1200,7 +1198,7 @@ public struct ComposeUp: AsyncParsableCommand, @unchecked Sendable {
     private func buildService(_ buildConfig: Build, for service: Service, serviceName: String, forceBuild: Bool = false) async throws -> String {
         // Determine image tag for built image
         let imageToRun = service.image ?? "\(serviceName):latest"
-        if !forceBuild, !rebuild, service.pull_policy != .build,
+        if !forceBuild,
            try await PullPolicy.isLocal(imageToRun, platform: service.effectivePullPlatform()) {
             return imageToRun
         }
