@@ -19,16 +19,15 @@
 //  Container-Compose
 //
 
-
 import ArgumentParser
 import ContainerAPIClient
 import ContainerCommands
+import ContainerPersistence
 import Foundation
-import Rainbow
 import TerminalProgress
 import Yams
 
-public struct ComposePull: AsyncParsableCommand {
+public struct ComposePull: AsyncLoggableCommand {
     public init() {}
 
     public static let configuration: CommandConfiguration = .init(
@@ -54,7 +53,7 @@ public struct ComposePull: AsyncParsableCommand {
     var project: ComposeProjectOptions
 
     @OptionGroup
-    var logging: Flags.Logging
+    public var logOptions: Flags.Logging
 
     public mutating func run() async throws {
         let resolved = try project.resolve(filteringBy: services)
@@ -81,7 +80,11 @@ public struct ComposePull: AsyncParsableCommand {
             }
         }
 
-        let (items, buildOnly) = Self.pullPlan(for: targets)
+        // Build-only projects can skip the pull without a running Container service.
+        let config = targets.contains { $0.service.image != nil }
+            ? try await ClientHealthCheck.loadContainerSystemConfig()
+            : ContainerSystemConfig()
+        let (items, buildOnly) = Self.pullPlan(for: targets, config: config)
         for serviceName in buildOnly {
             // Build-only services have no image to pull; compose builds these.
             print("Skipping \(serviceName) (no image, built from a Dockerfile)")
@@ -91,7 +94,8 @@ public struct ComposePull: AsyncParsableCommand {
             return
         }
 
-        let display = PullProgressDisplay(labels: items.map(\.label), interactive: isatty(STDOUT_FILENO) == 1)
+        log.debug("Pulling \(items.count) distinct images for \(targets.count) services")
+        let display = PullProgressDisplay(labels: items.map(\.label))
         await display.start()
         async let animation: Void = display.animate()
 
@@ -102,7 +106,7 @@ public struct ComposePull: AsyncParsableCommand {
                 guard let (index, item) = remaining.next() else { return }
                 group.addTask {
                     do {
-                        try await Self.pull(item) { await display.update(index, $0) }
+                        try await Self.pull(item, config: config) { await display.update(index, $0) }
                         await display.finish(index, error: nil)
                     } catch {
                         await display.finish(index, error: error)
@@ -170,7 +174,9 @@ public struct ComposePull: AsyncParsableCommand {
     /// service order.
     ///
     /// - Returns: The pull items, and the build-only services (no `image:`).
-    static func pullPlan(for targets: [ComposeProject.ServiceTarget]) -> (items: [PullItem], buildOnly: [String]) {
+    static func pullPlan(
+        for targets: [ComposeProject.ServiceTarget], config: ContainerSystemConfig = .init()
+    ) -> (items: [PullItem], buildOnly: [String]) {
         var items: [PullItem] = []
         var buildOnly: [String] = []
         var indexByKey: [String: Int] = [:]
@@ -181,7 +187,9 @@ public struct ComposePull: AsyncParsableCommand {
                 continue
             }
             let platform = target.service.effectivePullPlatform()
-            let key = "\(image)|\(platform ?? "")"
+            // Invalid references still get their own failure without aborting the other pulls.
+            let reference = (try? ClientImage.normalizeReference(image, containerSystemConfig: config)) ?? image
+            let key = "\(reference)|\(platform ?? "")"
             if let index = indexByKey[key] {
                 items[index].services.append(target.serviceName)
             } else {
@@ -199,11 +207,10 @@ public struct ComposePull: AsyncParsableCommand {
     /// Calls the client API directly rather than `container image pull`, whose
     /// single-line progress bar can't share the terminal with concurrent pulls.
     private static func pull(
-        _ item: PullItem,
+        _ item: PullItem, config: ContainerSystemConfig,
         progress: @escaping @Sendable (PullProgressDisplay.Update) async -> Void
     ) async throws {
         await progress(.phase("Fetching"))
-        let config = try await ClientHealthCheck.loadContainerSystemConfig()
         let platform = try DefaultPlatform.resolve(platform: item.platform, os: nil, arch: nil)
 
         let image = try await ClientImage.pull(
@@ -212,175 +219,5 @@ public struct ComposePull: AsyncParsableCommand {
 
         await progress(.phase("Unpacking"))
         try await image.unpack(platform: platform, progressUpdate: { await progress(.events($0)) })
-    }
-}
-
-/// Renders one progress line per concurrent pull. On a terminal the lines are
-/// redrawn in place; otherwise only start and finish lines are printed.
-actor PullProgressDisplay {
-    enum Update: Sendable {
-        case phase(String)
-        case events([ProgressUpdateEvent])
-    }
-
-    struct Line {
-        var label: String
-        var phase = "Waiting"
-        var size: Int64 = 0
-        var totalSize: Int64 = 0
-        var items = 0
-        var totalItems = 0
-        var started: TimeInterval?
-        var finished: TimeInterval?
-        var done = false
-        var error: String?
-    }
-
-    private var lines: [Line]
-    private let interactive: Bool
-    private var frame = 0
-    private(set) var hasFailures = false
-
-    init(labels: [String], interactive: Bool) {
-        self.lines = labels.map { Line(label: $0) }
-        self.interactive = interactive
-    }
-
-    func start() {
-        guard interactive else { return }
-        draw(initial: true)
-    }
-
-    func animate() async {
-        guard interactive else { return }
-        while lines.contains(where: { !$0.done }) {
-            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
-            guard lines.contains(where: { !$0.done }) else { return }
-            frame += 1
-            draw()
-        }
-    }
-
-    func update(_ index: Int, _ update: Update) {
-        switch update {
-        case .phase(let phase):
-            if !interactive && phase == "Fetching" { print("Pulling \(lines[index].label)...") }
-            if lines[index].started == nil { lines[index].started = ProcessInfo.processInfo.systemUptime }
-            lines[index].phase = phase
-            lines[index].size = 0
-            lines[index].totalSize = 0
-            lines[index].items = 0
-            lines[index].totalItems = 0
-        case .events(let events):
-            for event in events { Self.apply(event, to: &lines[index]) }
-        }
-    }
-
-    func finish(_ index: Int, error: Error?) {
-        lines[index].done = true
-        lines[index].finished = ProcessInfo.processInfo.systemUptime
-        if let error {
-            lines[index].error = String(describing: error)
-            hasFailures = true
-        }
-        if interactive {
-            if lines.allSatisfy(\.done) {
-                draw()
-                for line in lines {
-                    if let error = line.error { print("Error pulling \(line.label): \(error)") }
-                }
-            }
-        } else if let message = lines[index].error {
-            print("Error pulling \(lines[index].label): \(message)")
-        } else {
-            print("Pulled \(lines[index].label)")
-        }
-    }
-
-    static func apply(_ event: ProgressUpdateEvent, to line: inout Line) {
-        switch event {
-        case .addSize(let n): line.size += n
-        case .setSize(let n): line.size = n
-        case .addTotalSize(let n): line.totalSize += n
-        case .setTotalSize(let n): line.totalSize = n
-        case .addItems(let n): line.items += n
-        case .setItems(let n): line.items = n
-        case .addTotalItems(let n): line.totalItems += n
-        case .setTotalItems(let n): line.totalItems = n
-        default: break
-        }
-    }
-
-    private func draw(initial: Bool = false) {
-        var size = winsize()
-        _ = ioctl(STDOUT_FILENO, TIOCGWINSZ, &size)
-        let width = size.ws_col > 0 ? Int(size.ws_col) - 1 : 79
-        let rows = Self.render(lines, width: width, now: ProcessInfo.processInfo.systemUptime, frame: frame)
-        var out = initial ? "" : "\u{1B}[\(rows.count)A"
-        for row in rows { out += "\u{1B}[2K" + row + "\n" }
-        FileHandle.standardOutput.write(Data(out.utf8))
-    }
-
-    static func render(_ lines: [Line], width: Int, now: TimeInterval, frame: Int = 0) -> [String] {
-        let completed = lines.count(where: \.done)
-        let header = "[+] Pulling \(completed)/\(lines.count)"
-        let spinner = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
-        let labelWidth = min(lines.map(\.label.count).max() ?? 0, max(1, width / 3))
-        let rows = lines.map { line in
-            let icon: String
-            let status: String
-            if line.error != nil {
-                icon = "✘".red
-                status = "Error"
-            } else if line.done {
-                icon = "✔".green
-                status = "Pulled"
-            } else {
-                icon = line.started == nil ? "○" : String(spinner[frame % spinner.count]).cyan
-                status = line.phase
-            }
-            let label = line.label.count > labelWidth
-                ? String(line.label.prefix(labelWidth - 1)) + "…"
-                : line.label.padding(toLength: labelWidth, withPad: " ", startingAt: 0)
-            let elapsed = line.started.map { String(format: "%.1fs", (line.finished ?? now) - $0) } ?? ""
-            let available = width - 3 - elapsed.count
-            var body = "\(label) \(status)"
-            if !line.done {
-                let prefix = "\(label) " + status.padding(toLength: 10, withPad: " ", startingAt: 0)
-                let progress = Self.progress(line, width: available - prefix.count - 1)
-                if !progress.isEmpty { body = prefix + progress }
-            }
-            if body.count >= available { return " \(icon) " + body.prefix(max(0, width - 3)) }
-            return " \(icon) " + body.padding(toLength: available, withPad: " ", startingAt: 0) + elapsed
-        }
-        return [String(header.prefix(width))] + rows
-    }
-
-    private static func progress(_ line: Line, width: Int) -> String {
-        let fraction: Double?
-        let detail: String
-        if line.totalSize > 0 {
-            fraction = Double(line.size) / Double(line.totalSize)
-            detail = "\(Self.bytes(line.size)) / \(Self.bytes(line.totalSize))"
-        } else if line.totalItems > 0 {
-            fraction = Double(line.items) / Double(line.totalItems)
-            detail = "\(line.items) / \(line.totalItems)"
-        } else {
-            fraction = nil
-            detail = ""
-        }
-        guard let fraction else { return "" }
-        let clamped = min(max(fraction, 0), 1)
-        let percent = "\(Int(clamped * 100))%"
-        guard width >= 12 else { return width >= percent.count ? percent : "" }
-        let size = width >= 21 + detail.count ? " \(detail)" : ""
-        let length = min(20, width - 7 - size.count)
-        let filled = Int(clamped * Double(length))
-        let bar = String(repeating: "█", count: filled) + String(repeating: "░", count: length - filled)
-        return "[\(bar)] \(percent)\(size)"
-    }
-
-    private static func bytes(_ count: Int64) -> String {
-        ByteCountFormatter.string(fromByteCount: count, countStyle: .file)
     }
 }

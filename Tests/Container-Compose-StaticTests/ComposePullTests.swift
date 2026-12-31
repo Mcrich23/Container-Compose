@@ -121,6 +121,26 @@ extension ComposePullTests {
             candidateContainerNames: ["demo-\(name)"])
     }
 
+    @Test("Equivalent image names share a pull only on the same platform")
+    func normalizedPulls() {
+        let targets = ["linux/arm64", "linux/arm64", "linux/amd64"].enumerated().map { index, platform in
+            ComposeProject.ServiceTarget(
+                serviceName: "service\(index)",
+                service: Service(image: index == 0 ? "alpine" : "docker.io/library/alpine:latest", platform: platform),
+                candidateContainerNames: [])
+        }
+        let (items, _) = ComposePull.pullPlan(for: targets)
+        #expect(items.map(\.services) == [["service0", "service1"], ["service2"]])
+        #expect(items.first?.image == "alpine")
+    }
+
+    @Test("Progress rows leave space for the header and cursor")
+    func terminalHeight() {
+        #expect(PullProgressDisplay.fits(imageCount: 3, rows: 5))
+        #expect(!PullProgressDisplay.fits(imageCount: 3, rows: 4))
+        #expect(!PullProgressDisplay.fits(imageCount: 1, rows: 0))
+    }
+
     @Test("Services sharing an image pull it once, order preserved")
     func planDeduplicatesSharedImages() {
         let (items, buildOnly) = ComposePull.pullPlan(
