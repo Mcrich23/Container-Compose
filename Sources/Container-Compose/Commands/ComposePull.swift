@@ -24,6 +24,7 @@ import ArgumentParser
 import ContainerAPIClient
 import ContainerCommands
 import Foundation
+import Rainbow
 import TerminalProgress
 import Yams
 
@@ -67,6 +68,7 @@ public struct ComposePull: AsyncParsableCommand {
 
         let display = PullProgressDisplay(labels: items.map(\.label), interactive: isatty(STDOUT_FILENO) == 1)
         await display.start()
+        async let animation: Void = display.animate()
 
         await withTaskGroup(of: Void.self) { group in
             var remaining = items.enumerated().makeIterator()
@@ -86,6 +88,7 @@ public struct ComposePull: AsyncParsableCommand {
             for _ in 0..<Self.maxConcurrentPulls { startNext() }
             for await _ in group { startNext() }
         }
+        await animation
         if await display.hasFailures {
             throw ExitCode.failure
         }
@@ -161,10 +164,10 @@ public struct ComposePull: AsyncParsableCommand {
         _ item: PullItem,
         progress: @escaping @Sendable (PullProgressDisplay.Update) async -> Void
     ) async throws {
+        await progress(.phase("Fetching"))
         let config = try await ClientHealthCheck.loadContainerSystemConfig()
         let platform = try DefaultPlatform.resolve(platform: item.platform, os: nil, arch: nil)
 
-        await progress(.phase("Fetching"))
         let image = try await ClientImage.pull(
             reference: item.image, platform: platform, scheme: .https, containerSystemConfig: config,
             progressUpdate: { await progress(.events($0)) })
@@ -189,13 +192,15 @@ actor PullProgressDisplay {
         var totalSize: Int64 = 0
         var items = 0
         var totalItems = 0
+        var started: TimeInterval?
+        var finished: TimeInterval?
         var done = false
         var error: String?
     }
 
     private var lines: [Line]
     private let interactive: Bool
-    private var lastDraw = Date.distantPast
+    private var frame = 0
     private(set) var hasFailures = false
 
     init(labels: [String], interactive: Bool) {
@@ -205,34 +210,48 @@ actor PullProgressDisplay {
 
     func start() {
         guard interactive else { return }
-        for line in lines { print(Self.render(line)) }
-        fflush(stdout)
+        draw(initial: true)
+    }
+
+    func animate() async {
+        guard interactive else { return }
+        while lines.contains(where: { !$0.done }) {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard lines.contains(where: { !$0.done }) else { return }
+            frame += 1
+            draw()
+        }
     }
 
     func update(_ index: Int, _ update: Update) {
         switch update {
         case .phase(let phase):
             if !interactive && phase == "Fetching" { print("Pulling \(lines[index].label)...") }
+            if lines[index].started == nil { lines[index].started = ProcessInfo.processInfo.systemUptime }
             lines[index].phase = phase
             lines[index].size = 0
             lines[index].totalSize = 0
             lines[index].items = 0
             lines[index].totalItems = 0
-            draw(force: true)
         case .events(let events):
             for event in events { Self.apply(event, to: &lines[index]) }
-            draw(force: false)
         }
     }
 
     func finish(_ index: Int, error: Error?) {
         lines[index].done = true
+        lines[index].finished = ProcessInfo.processInfo.systemUptime
         if let error {
             lines[index].error = String(describing: error)
             hasFailures = true
         }
         if interactive {
-            draw(force: true)
+            if lines.allSatisfy(\.done) {
+                draw()
+                for line in lines {
+                    if let error = line.error { print("Error pulling \(line.label): \(error)") }
+                }
+            }
         } else if let message = lines[index].error {
             print("Error pulling \(lines[index].label): \(message)")
         } else {
@@ -254,21 +273,52 @@ actor PullProgressDisplay {
         }
     }
 
-    /// Redraws every line in place, at most ten times a second unless forced.
-    private func draw(force: Bool) {
-        guard interactive else { return }
-        let now = Date()
-        guard force || now.timeIntervalSince(lastDraw) >= 0.1 else { return }
-        lastDraw = now
-        var out = "\u{1B}[\(lines.count)A"
-        for line in lines { out += "\u{1B}[2K" + Self.render(line) + "\n" }
+    private func draw(initial: Bool = false) {
+        var size = winsize()
+        _ = ioctl(STDOUT_FILENO, TIOCGWINSZ, &size)
+        let width = size.ws_col > 0 ? Int(size.ws_col) - 1 : 79
+        let rows = Self.render(lines, width: width, now: ProcessInfo.processInfo.systemUptime, frame: frame)
+        var out = initial ? "" : "\u{1B}[\(rows.count)A"
+        for row in rows { out += "\u{1B}[2K" + row + "\n" }
         FileHandle.standardOutput.write(Data(out.utf8))
     }
 
-    static func render(_ line: Line) -> String {
-        if let error = line.error { return "\(line.label)  failed: \(error)" }
-        if line.done { return "\(line.label)  done" }
+    static func render(_ lines: [Line], width: Int, now: TimeInterval, frame: Int = 0) -> [String] {
+        let completed = lines.count(where: \.done)
+        let header = "[+] Pulling \(completed)/\(lines.count)"
+        let spinner = Array("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
+        let labelWidth = min(lines.map(\.label.count).max() ?? 0, max(1, width / 3))
+        let rows = lines.map { line in
+            let icon: String
+            let status: String
+            if line.error != nil {
+                icon = "✘".red
+                status = "Error"
+            } else if line.done {
+                icon = "✔".green
+                status = "Pulled"
+            } else {
+                icon = line.started == nil ? "○" : String(spinner[frame % spinner.count]).cyan
+                status = line.phase
+            }
+            let label = line.label.count > labelWidth
+                ? String(line.label.prefix(labelWidth - 1)) + "…"
+                : line.label.padding(toLength: labelWidth, withPad: " ", startingAt: 0)
+            let elapsed = line.started.map { String(format: "%.1fs", (line.finished ?? now) - $0) } ?? ""
+            let available = width - 3 - elapsed.count
+            var body = "\(label) \(status)"
+            if !line.done {
+                let prefix = "\(label) " + status.padding(toLength: 10, withPad: " ", startingAt: 0)
+                let progress = Self.progress(line, width: available - prefix.count - 1)
+                if !progress.isEmpty { body = prefix + progress }
+            }
+            if body.count >= available { return " \(icon) " + body.prefix(max(0, width - 3)) }
+            return " \(icon) " + body.padding(toLength: available, withPad: " ", startingAt: 0) + elapsed
+        }
+        return [String(header.prefix(width))] + rows
+    }
 
+    private static func progress(_ line: Line, width: Int) -> String {
         let fraction: Double?
         let detail: String
         if line.totalSize > 0 {
@@ -281,12 +331,15 @@ actor PullProgressDisplay {
             fraction = nil
             detail = ""
         }
-        guard let fraction else { return "\(line.label)  \(line.phase)" }
+        guard let fraction else { return "" }
         let clamped = min(max(fraction, 0), 1)
-        let width = 20
-        let filled = Int(clamped * Double(width))
-        let bar = String(repeating: "=", count: filled) + String(repeating: " ", count: width - filled)
-        return "\(line.label)  \(line.phase) [\(bar)] \(Int(clamped * 100))% \(detail)"
+        let percent = "\(Int(clamped * 100))%"
+        guard width >= 12 else { return width >= percent.count ? percent : "" }
+        let size = width >= 21 + detail.count ? " \(detail)" : ""
+        let length = min(20, width - 7 - size.count)
+        let filled = Int(clamped * Double(length))
+        let bar = String(repeating: "█", count: filled) + String(repeating: "░", count: length - filled)
+        return "[\(bar)] \(percent)\(size)"
     }
 
     private static func bytes(_ count: Int64) -> String {

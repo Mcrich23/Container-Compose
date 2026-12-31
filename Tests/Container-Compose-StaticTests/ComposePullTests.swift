@@ -146,9 +146,28 @@ extension ComposePullTests {
         line.phase = "Fetching"
         line.size = 50
         line.totalSize = 100
-        let out = PullProgressDisplay.render(line)
-        #expect(out.hasPrefix("web (nginx:1)  Fetching [=========="))
-        #expect(out.contains("50%"))
+        line.started = 1
+        let rows = PullProgressDisplay.render([line], width: 80, now: 3.5)
+        #expect(rows[0] == "[+] Pulling 0/1")
+        #expect(rows[1].contains("web (nginx:1) Fetching  [██████████░░░░░░░░░░] 50%"))
+        #expect(rows[1].contains(" / "))
+        #expect(rows[1].hasSuffix("2.5s"))
+    }
+
+    @Test("Shared images have one row and narrow terminals keep the bar")
+    func renderSharedImage() {
+        let (items, _) = ComposePull.pullPlan(for: [
+            target("web", image: "app"), target("worker", image: "app"),
+        ])
+        let line = PullProgressDisplay.Line(
+            label: items[0].label, phase: "Unpacking", items: 1, totalItems: 4, started: 0)
+        let wide = PullProgressDisplay.render([line], width: 80, now: 1)
+        #expect(wide[1].contains("web, worker (app) Unpacking"))
+        #expect(wide[1].contains("25% 1 / 4"))
+        let narrow = PullProgressDisplay.render([line], width: 48, now: 1)
+        #expect(narrow[1].contains("… Unpacking ["))
+        #expect(narrow[1].contains("25%"))
+        #expect(narrow[1].hasSuffix("1.0s"))
     }
 
     @Test("Progress events accumulate into the line")
@@ -164,10 +183,18 @@ extension ComposePullTests {
 
     @Test("Finished and failed lines replace the bar")
     func renderTerminalStates() {
-        var line = PullProgressDisplay.Line(label: "x")
-        line.done = true
-        #expect(PullProgressDisplay.render(line) == "x  done")
-        line.error = "boom"
-        #expect(PullProgressDisplay.render(line) == "x  failed: boom")
+        let lines = [
+            PullProgressDisplay.Line(label: "db", started: 1, finished: 2, done: true),
+            PullProgressDisplay.Line(label: "cache", started: 1, finished: 3, done: true, error: "boom\nmore"),
+            PullProgressDisplay.Line(label: "web"),
+        ]
+        let rows = PullProgressDisplay.render(lines, width: 60, now: 10)
+        #expect(rows[0] == "[+] Pulling 2/3")
+        #expect(rows[1].contains("db    Pulled"))
+        #expect(rows[1].hasSuffix("1.0s"))
+        #expect(rows[2].contains("cache Error"))
+        #expect(rows[2].hasSuffix("2.0s"))
+        #expect(!rows[2].contains("\n"))
+        #expect(rows[3].contains("web   Waiting"))
     }
 }
