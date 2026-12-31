@@ -280,18 +280,21 @@ public struct Service: Codable, Hashable {
 
         ports = try container.decodeIfPresent([String].self, forKey: .ports)
 
-        // Decode 'command' which can be either a single string or an array of
-        // strings. Per the Compose spec, the string form is shorthand for the
-        // equivalent word-split list — not a single argv entry — so it's tokenized
-        // with ShellWords rather than kept as one element (see ShellWords.swift).
-        if let cmdArray = try? container.decodeIfPresent([String].self, forKey: .command) {
-            command = cmdArray
-        } else if let cmdString = try? container.decodeIfPresent(String.self, forKey: .command) {
-            command = ShellWords.split(cmdString)
-        } else {
-            command = nil
+        func decodeArguments(_ key: CodingKeys) throws -> [String]? {
+            if let arguments = try? container.decode([String].self, forKey: key) {
+                return arguments
+            }
+            guard let string = try container.decodeIfPresent(String.self, forKey: key) else { return nil }
+            do {
+                return try ShellWords.split(string)
+            } catch {
+                throw DecodingError.dataCorruptedError(
+                    forKey: key, in: container, debugDescription: "Invalid \(key.stringValue): \(error.rawValue)")
+            }
         }
-        
+
+        command = try decodeArguments(.command)
+
         if let dependsOnString = try? container.decodeIfPresent(String.self, forKey: .depends_on) {
             depends_on = [dependsOnString]
             dependencyConditions = [dependsOnString: ServiceDependency()]
@@ -333,15 +336,7 @@ public struct Service: Codable, Hashable {
         }
         hostname = try container.decodeIfPresent(String.self, forKey: .hostname)
         
-        // Decode 'entrypoint' which can be either a single string or an array of
-        // strings; the string form is word-split the same way as 'command' above.
-        if let entrypointArray = try? container.decodeIfPresent([String].self, forKey: .entrypoint) {
-            entrypoint = entrypointArray
-        } else if let entrypointString = try? container.decodeIfPresent(String.self, forKey: .entrypoint) {
-            entrypoint = ShellWords.split(entrypointString)
-        } else {
-            entrypoint = nil
-        }
+        entrypoint = try decodeArguments(.entrypoint)
 
         privileged = try container.decodeIfPresent(Bool.self, forKey: .privileged)
         read_only = try container.decodeIfPresent(Bool.self, forKey: .read_only)

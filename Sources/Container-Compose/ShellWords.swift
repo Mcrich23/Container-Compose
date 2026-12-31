@@ -14,27 +14,18 @@
 // limitations under the License.
 //===----------------------------------------------------------------------===//
 
-/// Splits a Compose `command:`/`entrypoint:` string value into argv-style words.
-///
-/// Per the Compose spec, the string form of `command`/`entrypoint` is shorthand
-/// for the equivalent list form — `command: bundle exec thin -p 3000` means the
-/// same thing as `command: ["bundle", "exec", "thin", "-p", "3000"]` — not a
-/// `/bin/sh -c "<string>"` wrapper. Decoding a bare string into a single-element
-/// array (the previous behavior here) instead passes the whole string as one
-/// argv entry to `container run`, so callers relying on the documented
-/// string-form shorthand (e.g. `command: sh -c "foo && bar"`, expecting argv
-/// `["sh", "-c", "foo && bar"]`) would see it break.
+/// Splits string-form Compose commands and entrypoints into arguments without running a shell.
 public enum ShellWords {
-    /// Tokenizes `input` using POSIX-ish shell word-splitting: unquoted
-    /// whitespace separates words, single quotes preserve their contents
-    /// literally, double quotes preserve their contents except for `\"`, `\\`,
-    /// `\$`, and `` \` `` (which drop the backslash), and a backslash outside
-    /// any quotes escapes the following character. This mirrors the tokenizer
-    /// Docker Compose itself uses for the string form of `command`/`entrypoint`
-    /// (no globbing, variable expansion, or command substitution — those don't
-    /// apply here since the result is passed directly as argv, never run
-    /// through an actual shell).
-    public static func split(_ input: String) -> [String] {
+    public enum ParseError: String, Error {
+        case unterminatedSingleQuote = "Unterminated single quote"
+        case unterminatedDoubleQuote = "Unterminated double quote"
+        case trailingEscape = "Expected a character after the trailing backslash"
+    }
+
+    /// Splits on unquoted whitespace and preserves quoted empty arguments.
+    ///
+    /// - Throws: A parsing error for an unmatched quote or an incomplete escape.
+    public static func split(_ input: String) throws(ParseError) -> [String] {
         var words: [String] = []
         var current = ""
         var hasCurrent = false
@@ -62,10 +53,9 @@ public enum ShellWords {
                     quote = .double
                     hasCurrent = true
                 case "\\":
-                    if let escaped = iterator.next() {
-                        current.append(escaped)
-                        hasCurrent = true
-                    }
+                    guard let escaped = iterator.next() else { throw .trailingEscape }
+                    current.append(escaped)
+                    hasCurrent = true
                 default:
                     current.append(char)
                     hasCurrent = true
@@ -94,6 +84,12 @@ public enum ShellWords {
                     current.append(char)
                 }
             }
+        }
+
+        switch quote {
+        case .single: throw .unterminatedSingleQuote
+        case .double: throw .unterminatedDoubleQuote
+        case .none: break
         }
 
         if hasCurrent {
