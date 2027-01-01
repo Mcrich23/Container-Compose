@@ -30,13 +30,13 @@ public struct Main: AsyncParsableCommand {
         subcommands: [
             ComposeUp.self,
             ComposeDown.self,
+            ComposeRestart.self,
+            ComposeKill.self,
             ComposeBuild.self,
             ComposePull.self,
             ComposePs.self,
             ComposePort.self,
             ComposeImages.self,
-            ComposeRestart.self,
-            ComposeKill.self,
             ComposeDoctor.self,
             Version.self
         ])
