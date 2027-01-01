@@ -19,11 +19,11 @@ import Testing
 
 struct ComposeDoctorTests {
     @Test(arguments: [
-        ("container CLI version 1.7.1 (build: release, commit: abc1234)", "1.7.1"),
-        ("container CLI version 1.7.2", "1.7.2"),
+        ("container CLI version 1.8.0 (build: release, commit: abc1234)", "1.8.0"),
+        ("container CLI version 1.8.1", "1.8.1"),
         ("container CLI version 1.10.0", "1.10.0"),
         ("container CLI version 2.0.0-rc.1", "2.0.0-rc.1"),
-        ("container CLI version 1.7.1+build.5", "1.7.1+build.5"),
+        ("container CLI version 1.8.0+build.5", "1.8.0+build.5"),
     ])
     func acceptsMinimumOrNewer(_ response: String, _ expected: String) throws {
         #expect(try ComposeDoctor.checkVersion(response) == expected)
@@ -31,8 +31,8 @@ struct ComposeDoctorTests {
 
     @Test(arguments: [
         "container CLI version 1.5.0 (build: release, commit: unspeci)",
-        "container CLI version 1.7.0",
-        "container CLI version 1.7.1-rc.1",
+        "container CLI version 1.7.1",
+        "container CLI version 1.8.0-rc.1",
         "container CLI version 0.9.9",
         "container CLI version 1.8.0+",
         "container CLI version 1.8.0-rc..1",
