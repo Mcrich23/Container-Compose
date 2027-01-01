@@ -29,7 +29,7 @@ struct ComposeDoctor: ParsableCommand {
     ///
     /// - Important: Keep this in sync with the `container` version in
     ///   `Package.resolved`.
-    static let minimumVersion = "1.7.1"
+    static let minimumVersion = "1.8.0"
 
     func run() throws {
         print(Main.versionString)
@@ -74,7 +74,7 @@ struct ComposeDoctor: ParsableCommand {
     /// against ``minimumVersion``.
     ///
     /// Newer releases pass. A prerelease of the minimum version, such as
-    /// `1.7.1-rc.1`, fails because it predates that release.
+    /// `1.8.0-rc.1`, fails because it predates that release.
     ///
     /// - Returns: The installed version as printed, including any suffix.
     /// - Throws: A `ValidationError` when the output has no readable version
