@@ -51,4 +51,25 @@ struct ComposeDoctorTests {
     func minimumVersionParses() {
         #expect(SemanticVersion(ComposeDoctor.minimumVersion) != nil)
     }
+
+    @Test("Only an older Container version triggers a startup warning")
+    func startupWarning() {
+        let minimum = ComposeDoctor.minimumVersion
+        let warning = Main.startupWarning(arguments: ["version"]) { "container CLI version 1.5.0" }
+        #expect(warning == "Warning: Apple Container 1.5.0 is installed. Update to \(minimum) or later.")
+
+        for response in ["container CLI version \(minimum)", "container CLI version 2.0.0", "unknown"] {
+            #expect(Main.startupWarning(arguments: ["version"]) { response } == nil)
+        }
+        #expect(Main.startupWarning(arguments: ["version"]) { throw ExitCode.failure } == nil)
+    }
+
+    @Test("Doctor checks the version itself", arguments: [["doctor"], ["-p", "app", "doctor"]])
+    func doctorSkipsStartupCheck(arguments: [String]) {
+        let warning = Main.startupWarning(arguments: arguments) {
+            Issue.record("Unexpected version check")
+            return ""
+        }
+        #expect(warning == nil)
+    }
 }

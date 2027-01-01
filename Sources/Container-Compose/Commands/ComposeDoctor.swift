@@ -35,7 +35,7 @@ struct ComposeDoctor: ParsableCommand {
         print(Main.versionString)
 
         do {
-            let version = try Self.installedVersion()
+            let version = try Self.checkVersion(Self.versionOutput())
             print("[✓]".green, "Apple Container \(version) is compatible.")
         } catch {
             print("[✗]".red, error)
@@ -43,7 +43,7 @@ struct ComposeDoctor: ParsableCommand {
         }
     }
 
-    private static func installedVersion() throws -> String {
+    static func versionOutput() throws -> String {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
         process.arguments = ["container", "--version"]
@@ -67,7 +67,7 @@ struct ComposeDoctor: ParsableCommand {
         guard process.terminationStatus == 0 else {
             throw ValidationError("Couldn’t run `container --version`. \(response)")
         }
-        return try checkVersion(response)
+        return response
     }
 
     /// Reads the version from `container --version` output and checks it
@@ -80,6 +80,14 @@ struct ComposeDoctor: ParsableCommand {
     /// - Throws: A `ValidationError` when the output has no readable version
     ///   or the version is older than ``minimumVersion``.
     static func checkVersion(_ response: String) throws -> String {
+        let result = try parseVersion(response)
+        if let warning = result.warning {
+            throw ValidationError(warning)
+        }
+        return result.version
+    }
+
+    static func parseVersion(_ response: String) throws -> (version: String, warning: String?) {
         guard let match = response.wholeMatch(
             of: /container CLI version (\S+)(?: \([^\r\n]*\))?/
         ), let installed = SemanticVersion(String(match.1)),
@@ -88,13 +96,11 @@ struct ComposeDoctor: ParsableCommand {
             throw ValidationError("Couldn’t read the Apple Container version. Run `container --version` to check the output.")
         }
 
-        guard installed >= minimum else {
-            throw ValidationError(
-                "Apple Container \(match.1) is installed. Update to \(Self.minimumVersion) or later."
-            )
-        }
-
-        return String(match.1)
+        let version = String(match.1)
+        let warning = installed < minimum
+            ? "Apple Container \(version) is installed. Update to \(minimumVersion) or later."
+            : nil
+        return (version, warning)
     }
 }
 

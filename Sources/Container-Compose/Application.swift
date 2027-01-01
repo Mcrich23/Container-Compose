@@ -43,4 +43,21 @@ public struct Main: AsyncParsableCommand {
     var composeFileOptions: ComposeFileOptions
 
     public init() {}
+
+    package static func startupWarning(arguments: [String]) -> String? {
+        startupWarning(arguments: arguments, versionOutput: ComposeDoctor.versionOutput)
+    }
+
+    static func startupWarning(
+        arguments: [String],
+        versionOutput: () throws -> String
+    ) -> String? {
+        // Doctor already reports version problems, including when project options precede it.
+        if arguments.contains("doctor"), (try? parseAsRoot(arguments)) is ComposeDoctor {
+            return nil
+        }
+        guard let result = try? ComposeDoctor.parseVersion(versionOutput()),
+              let warning = result.warning else { return nil }
+        return "Warning: \(warning)"
+    }
 }
