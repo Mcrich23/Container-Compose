@@ -16,6 +16,7 @@
 
 import Foundation
 import ArgumentParser
+import Rainbow
 
 public struct Main: AsyncParsableCommand {
     private static let commandName: String = "container-compose"
@@ -45,7 +46,10 @@ public struct Main: AsyncParsableCommand {
     public init() {}
 
     package static func startupWarning(arguments: [String]) -> String? {
-        startupWarning(arguments: arguments, versionOutput: ComposeDoctor.versionOutput)
+        guard let warning = startupWarning(arguments: arguments, versionOutput: ComposeDoctor.versionOutput) else {
+            return nil
+        }
+        return isatty(STDERR_FILENO) == 1 ? warning.yellow : warning
     }
 
     static func startupWarning(
