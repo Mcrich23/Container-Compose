@@ -42,7 +42,7 @@ Command support includes both available behavior and known gaps. A command being
 | `start` | Partial | Starts existing stopped containers for enabled or named services in dependency order. Named services start only themselves. | Does not create missing containers; use `up`. Services without a container are skipped with a warning. |
 | `doctor` | Supported | Checks that the installed Apple Container CLI is at least the release Container-Compose is built against. | Exits with an error if the CLI is older or its version cannot be read. Newer releases pass without being verified against this build. |
 | `version` | Supported | Prints the Container-Compose version. | - |
-| `run`, `logs`, `exec`, `restart`, `config`, `watch` | Unsupported | - | These subcommands are not implemented. Use Apple Container directly where appropriate. |
+| All other subcommands | Unsupported | - | Examples include `run`, `logs`, `exec`, `config` and `watch`. Use Apple Container directly where appropriate. |
 
 Compose files can be selected with `-f`/`--file`, the working directory with `--cwd`, and the project name with `-p`/`--project-name`. Automatic discovery recognizes `compose.yml`, `compose.yaml`, `docker-compose.yml`, and `docker-compose.yaml`.
 
