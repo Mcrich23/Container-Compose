@@ -56,7 +56,7 @@ struct ComposeDoctorTests {
     func startupWarning() {
         let minimum = ComposeDoctor.minimumVersion
         let warning = Main.startupWarning(arguments: ["version"]) { "container CLI version 1.5.0" }
-        #expect(warning == "Warning: Apple Container 1.5.0 is installed. Update to \(minimum) or later.")
+        #expect(warning == "Warning: Apple Container 1.5.0 may not be fully compatible with this version of Container-Compose. Update to \(minimum) or later.")
 
         for response in ["container CLI version \(minimum)", "container CLI version 2.0.0", "unknown"] {
             #expect(Main.startupWarning(arguments: ["version"]) { response } == nil)

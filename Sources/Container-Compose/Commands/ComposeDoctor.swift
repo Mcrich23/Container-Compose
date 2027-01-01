@@ -98,7 +98,7 @@ struct ComposeDoctor: ParsableCommand {
 
         let version = String(match.1)
         let warning = installed < minimum
-            ? "Apple Container \(version) is installed. Update to \(minimumVersion) or later."
+            ? "Apple Container \(version) may not be fully compatible with this version of Container-Compose. Update to \(minimumVersion) or later."
             : nil
         return (version, warning)
     }
